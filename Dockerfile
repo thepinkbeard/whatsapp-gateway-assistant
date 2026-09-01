@@ -15,9 +15,15 @@ RUN apt-get update \
 
 WORKDIR /app
 
-COPY --from=builder /app/target/release/whatsapp-api /usr/local/bin/whatsapp-api
+RUN groupadd --system --gid 10001 app \
+    && useradd --system --uid 10001 --gid app --home-dir /app --shell /usr/sbin/nologin app
 
-RUN mkdir -p /app/data
+COPY --from=builder --chown=app:app /app/target/release/whatsapp-api /usr/local/bin/whatsapp-api
+
+RUN mkdir -p /app/data \
+    && chown app:app /app/data
+
+USER app
 
 EXPOSE 8080
 

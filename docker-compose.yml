@@ -1,10 +1,30 @@
 services:
-  api:
-    build: .
+  whatsapp-gateway:
+    image: ${IMAGE_REF:-creatus/whatsapp-gateway:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: whatsapp-gateway
+    restart: unless-stopped
+    stop_grace_period: 30s
     env_file:
       - .env
-    ports:
-      - "${PORT:-8080}:${PORT:-8080}"
     volumes:
       - ./data:/app/data
-    restart: unless-stopped
+    networks:
+      - proxy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=proxy
+      - traefik.http.routers.whatsapp-gateway.rule=Host(`whatsapp-gateway.pretonobran.co`)
+      - traefik.http.routers.whatsapp-gateway.entrypoints=websecure
+      - traefik.http.routers.whatsapp-gateway.tls.certresolver=myresolver
+      - traefik.http.services.whatsapp-gateway.loadbalancer.server.port=8080
+
+networks:
+  proxy:
+    external: true

@@ -52,3 +52,37 @@ docker compose up --build
 ```
 
 O Compose monta `./data` em `/app/data`, portanto a sessão sobreviverá à recriação do container.
+
+## Deploy com GitHub Actions e Traefik
+
+O workflow [deploy.yml](.github/workflows/deploy.yml) publica imagens para
+`linux/amd64` e `linux/arm64` e faz o deploy pelo digest da imagem publicada,
+evitando a ambiguidade de uma tag `latest`. Antes do primeiro deploy, crie no
+servidor `/root/apps/whatsapp-gateway/.env`, usando `.env.example` como
+referência, defina uma `API_KEY` segura e limite as permissões desse arquivo:
+
+```bash
+mkdir -p /root/apps/whatsapp-gateway
+install -m 600 /dev/null /root/apps/whatsapp-gateway/.env
+nano /root/apps/whatsapp-gateway/.env
+```
+
+O workflow assume que `PROD_SERVER_USERNAME` tem permissão para escrever em
+`/root/apps/whatsapp-gateway` (normalmente, `root`). Se usar um usuário sem
+privilégios, ajuste esse caminho e as permissões no workflow antes do deploy.
+
+O servidor também deve possuir a rede Docker externa `proxy`, o Traefik nessa
+rede, e os nomes de `entrypoint` e `certresolver` configurados no Compose. A
+API não expõe porta diretamente no host: o acesso ocorre pelo Traefik.
+Como o domínio configurado é público, a API key será a única barreira de acesso
+até que você configure uma lista de IPs permitidos ou uma rede privada no
+Traefik.
+
+Configure estes secrets no repositório GitHub:
+
+- `DOCKER_USERNAME` e `DOCKER_PASSWORD` — use um token de acesso do Docker Hub
+  como senha, não a senha da conta;
+- `PROD_SERVER_IP`, `PROD_SERVER_USERNAME` e `PROD_SERVER_PASSWORD`.
+
+Autenticação por chave SSH é preferível à senha para o acesso ao servidor; o
+workflow atual mantém a senha porque é o mecanismo já configurado nele.
