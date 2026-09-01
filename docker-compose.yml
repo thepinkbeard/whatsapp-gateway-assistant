@@ -1,6 +1,6 @@
 services:
   whatsapp-gateway:
-    image: ${IMAGE_REF:-creatus/whatsapp-gateway:latest}
+    image: creatus/whatsapp-gateway:latest
     build:
       context: .
       dockerfile: Dockerfile
