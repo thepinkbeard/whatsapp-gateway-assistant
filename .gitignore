@@ -1,0 +1,15 @@
+# Rust build artifacts
+/target/
+
+# Local configuration and secrets
+.env
+.env.local
+.env.*
+!.env.example
+
+# Persistent WhatsApp session database and SQLite sidecar files
+/data/
+
+# Local logs and operating-system metadata
+*.log
+.DS_Store
