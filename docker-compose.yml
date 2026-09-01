@@ -18,12 +18,11 @@ services:
     cap_drop:
       - ALL
     labels:
-      - traefik.enable=true
-      - traefik.docker.network=proxy
-      - traefik.http.routers.whatsapp-gateway.rule=Host(`whatsapp-gateway.pretonobran.co`)
-      - traefik.http.routers.whatsapp-gateway.entrypoints=websecure
-      - traefik.http.routers.whatsapp-gateway.tls.certresolver=myresolver
-      - traefik.http.services.whatsapp-gateway.loadbalancer.server.port=8080
+      - "traefik.enable=true"
+      - "traefik.docker.network=proxy"
+      - "traefik.http.routers.whatsapp-gateway.rule=Host(`whatsapp-gateway.pretonobran.co`)"
+      - "traefik.http.routers.whatsapp-gateway.entrypoints=websecure"
+      - "traefik.http.routers.whatsapp-gateway.tls.certresolver=myresolver"
 
 networks:
   proxy:
