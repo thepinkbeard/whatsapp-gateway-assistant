@@ -68,7 +68,7 @@ install -m 600 /dev/null /root/apps/whatsapp-gateway/.env
 nano /root/apps/whatsapp-gateway/.env
 ```
 
-O workflow assume que `PROD_SERVER_USERNAME` tem permissão para escrever em
+O workflow assume que `SERVER_USERNAME` tem permissão para escrever em
 `/root/apps/whatsapp-gateway` (normalmente, `root`). Se usar um usuário sem
 privilégios, ajuste esse caminho e as permissões no workflow antes do deploy.
 
@@ -83,7 +83,8 @@ Configure estes secrets no repositório GitHub:
 
 - `DOCKER_USERNAME` e `DOCKER_PASSWORD` — use um token de acesso do Docker Hub
   como senha, não a senha da conta;
-- `PROD_SERVER_IP`, `PROD_SERVER_USERNAME` e `PROD_SERVER_PASSWORD`.
+- `SERVER_IP`, `SERVER_USERNAME` e `SSH_PRIVATE_KEY`.
 
-Autenticação por chave SSH é preferível à senha para o acesso ao servidor; o
-workflow atual mantém a senha porque é o mecanismo já configurado nele.
+`SSH_PRIVATE_KEY` deve conter a chave privada completa. A chave pública
+correspondente precisa estar em `~/.ssh/authorized_keys` do usuário definido
+em `SERVER_USERNAME` no servidor.
