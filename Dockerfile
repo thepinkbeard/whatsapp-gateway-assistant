@@ -3,6 +3,15 @@ FROM rust:1.94-bookworm AS builder
 WORKDIR /app
 
 COPY Cargo.toml Cargo.lock ./
+
+# Compile dependencies in a layer that changes only when Cargo.toml or
+# Cargo.lock changes. The application source is copied afterwards, allowing
+# Buildx to reuse this expensive release build on normal code-only changes.
+RUN mkdir src \
+    && printf 'fn main() {}\n' > src/main.rs \
+    && cargo build --release --locked \
+    && rm -rf src
+
 COPY src ./src
 
 RUN cargo build --release --locked

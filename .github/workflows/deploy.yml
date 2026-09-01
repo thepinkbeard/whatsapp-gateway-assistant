@@ -17,9 +17,6 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
@@ -40,7 +37,9 @@ jobs:
           context: .
           file: ./Dockerfile
           push: true
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/amd64
+          cache-from: type=gha,scope=whatsapp-gateway
+          cache-to: type=gha,mode=max,scope=whatsapp-gateway
           tags: |
             ${{ secrets.DOCKER_USERNAME }}/whatsapp-gateway:latest
             ${{ secrets.DOCKER_USERNAME }}/whatsapp-gateway:${{ steps.vars.outputs.sha_short }}

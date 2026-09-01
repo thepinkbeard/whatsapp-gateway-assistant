@@ -55,11 +55,12 @@ O Compose monta `./data` em `/app/data`, portanto a sessão sobreviverá à recr
 
 ## Deploy com GitHub Actions e Traefik
 
-O workflow [deploy.yml](.github/workflows/deploy.yml) publica imagens para
-`linux/amd64` e `linux/arm64` e faz o deploy pelo digest da imagem publicada,
-evitando a ambiguidade de uma tag `latest`. Antes do primeiro deploy, crie no
-servidor `/root/apps/whatsapp-gateway/.env`, usando `.env.example` como
-referência, defina uma `API_KEY` segura e limite as permissões desse arquivo:
+O workflow [deploy.yml](.github/workflows/deploy.yml) publica uma imagem para
+`linux/amd64`, compatível com o servidor atual, e faz o deploy pelo digest da
+imagem publicada, evitando a ambiguidade de uma tag `latest`. Antes do primeiro
+deploy, crie no servidor `/root/apps/whatsapp-gateway/.env`, usando
+`.env.example` como referência, defina uma `API_KEY` segura e limite as
+permissões desse arquivo:
 
 ```bash
 mkdir -p /root/apps/whatsapp-gateway
