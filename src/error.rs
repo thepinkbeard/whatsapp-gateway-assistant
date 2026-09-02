@@ -14,6 +14,14 @@ pub enum AppError {
     WhatsAppNotConnected,
     #[error("message delivery failed")]
     WhatsAppSendFailed,
+    #[error("WhatsApp query failed")]
+    WhatsAppQueryFailed,
+    #[error("group not found")]
+    GroupNotFound,
+    #[error("observer not found")]
+    ObserverNotFound,
+    #[error("failed to persist observer configuration")]
+    StorageFailed,
 }
 
 #[derive(Serialize)]
@@ -34,7 +42,15 @@ impl IntoResponse for AppError {
                 "WHATSAPP_NOT_CONNECTED",
                 None,
             ),
-            Self::WhatsAppSendFailed => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", None),
+            Self::WhatsAppSendFailed | Self::WhatsAppQueryFailed | Self::StorageFailed => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", None)
+            }
+            Self::GroupNotFound => (
+                StatusCode::NOT_FOUND,
+                "GROUP_NOT_FOUND",
+                Some("Group is not in this WhatsApp session"),
+            ),
+            Self::ObserverNotFound => (StatusCode::NOT_FOUND, "OBSERVER_NOT_FOUND", None),
         };
         (status, Json(ErrorBody { error, message })).into_response()
     }

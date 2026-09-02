@@ -1,6 +1,7 @@
 mod api;
 mod config;
 mod error;
+mod observer;
 mod whatsapp;
 
 use std::sync::Arc;
@@ -11,7 +12,7 @@ use axum::{
     http::{HeaderMap, Request, StatusCode, header::HeaderName},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use config::Config;
 use tokio::net::TcpListener;
@@ -48,6 +49,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/message/code", post(api::messages::send_code_message))
         .route("/whatsapp/status", get(api::whatsapp::status))
         .route("/whatsapp/qr", get(api::whatsapp::qr_code))
+        .route("/groups", get(api::groups::list_groups))
+        .route(
+            "/group-observers",
+            put(api::observers::upsert_observer)
+                .get(api::observers::list_observers)
+                .delete(api::observers::delete_observer),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.api_key.clone(),
             require_api_key,

@@ -6,6 +6,7 @@
 .env.local
 .env.*
 !.env.example
+!httpie/env.example
 
 # Persistent WhatsApp session database and SQLite sidecar files
 /data/

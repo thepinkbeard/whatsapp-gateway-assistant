@@ -42,7 +42,66 @@ Na primeira inicialização, consulte `GET /whatsapp/qr` com `X-API-Key` para ob
   Web. Não é um template oficial `AUTHENTICATION` da Meta, portanto a
   renderização pode variar entre clientes do WhatsApp.
 
+- `GET /groups?q=` — protegido; lista os grupos em que a sessão participa.
+  O parâmetro opcional `q` filtra pelo nome do grupo, sem diferenciar
+  maiúsculas:
+
+  ```json
+  {
+    "groups": [
+      {
+        "id": "120363021033254949@g.us",
+        "name": "Equipe Fiscal",
+        "size": 12
+      }
+    ]
+  }
+  ```
+
+- `PUT /group-observers` — protegido; cadastra ou atualiza o webhook de um
+  grupo. O `bearer_token` é enviado ao endpoint de destino, não à API:
+
+  ```json
+  {
+    "group_id": "120363021033254949@g.us",
+    "url": "https://exemplo.com/hooks/whatsapp",
+    "bearer_token": "segredo"
+  }
+  ```
+
+- `GET /group-observers` — protegido; lista os cadastros. O token é mascarado.
+- `DELETE /group-observers` — protegido; remove o webhook de um grupo:
+
+  ```json
+  {
+    "group_id": "120363021033254949@g.us"
+  }
+  ```
+
+Quando alguém envia texto (ou mídia com caption) em um grupo observado, a API
+faz `POST` no endpoint cadastrado com `Authorization: Bearer <token>`:
+
+```json
+{
+  "event": "group_message",
+  "message_id": "3EB0TEST",
+  "group_id": "120363021033254949@g.us",
+  "sender_id": "140535792717872:80@lid",
+  "sender_phone": "5551999999999",
+  "sender_name": "Ana",
+  "text": "olá",
+  "timestamp": "2026-09-02T11:00:00+00:00",
+  "from_me": false
+}
+```
+
+`sender_phone` é o número em dígitos quando a sessão consegue resolver o LID
+do remetente; caso contrário vem `null`. `sender_id` continua sendo o JID
+original da mensagem.
+
 Os endpoints protegidos exigem `X-API-Key: <API_KEY>`.
+
+Exemplos prontos para a CLI do HTTPie estão em [`httpie/`](httpie/README.md).
 
 ## Docker
 
@@ -51,7 +110,8 @@ cp .env.example .env
 docker compose up --build
 ```
 
-O Compose monta `./data` em `/app/data`, portanto a sessão sobreviverá à recriação do container.
+O Compose monta `./data` em `/app/data`, portanto a sessão WhatsApp e os
+webhooks de grupo sobreviverão à recriação do container.
 
 ## Deploy com GitHub Actions e Traefik
 
