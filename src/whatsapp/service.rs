@@ -14,14 +14,28 @@ use whatsapp_rust::prelude::*;
 
 use crate::{
     error::AppError,
+    observer::{
+        Observer, ObserverStore, SharedObserverStore, dispatch_if_watched, matches_group_query,
+        observer_store_path, parse_group_id, validate_bearer_token, validate_webhook_url,
+        webhook_http_client,
+    },
     whatsapp::client::{Client, Jid},
 };
+use whatsapp_rust::wacore_binary::JidExt;
 
 /// A long-lived WhatsApp client shared by every HTTP request.
 pub struct WhatsAppService {
     client: Arc<Client>,
     current_qr: Arc<RwLock<Option<String>>>,
     tracked_messages: TrackedMessages,
+    observers: SharedObserverStore,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct GroupSummary {
+    pub id: String,
+    pub name: String,
+    pub size: Option<u32>,
 }
 
 type TrackedMessages = Arc<RwLock<HashMap<String, TrackedMessage>>>;
@@ -50,6 +64,10 @@ impl WhatsAppService {
         let tracked_messages: TrackedMessages = Arc::new(RwLock::new(HashMap::new()));
         let tracked_ack_messages = Arc::clone(&tracked_messages);
         let tracked_receipt_messages = Arc::clone(&tracked_messages);
+        let observers: SharedObserverStore =
+            Arc::new(ObserverStore::load(observer_store_path(database_path))?);
+        let observers_for_messages = Arc::clone(&observers);
+        let webhook_http = webhook_http_client()?;
 
         let bot = Bot::builder()
             .with_backend(store)
@@ -128,6 +146,13 @@ impl WhatsAppService {
             .on_logged_out(|_event| async move {
                 warn!("WhatsApp device was logged out");
             })
+            .on_message(move |ctx| {
+                let observers = Arc::clone(&observers_for_messages);
+                let http = webhook_http.clone();
+                async move {
+                    dispatch_if_watched(&observers, &http, &ctx).await;
+                }
+            })
             .build()
             .await?;
 
@@ -136,6 +161,7 @@ impl WhatsAppService {
             client: handle.client(),
             current_qr,
             tracked_messages,
+            observers,
         };
         Ok((service, handle))
     }
@@ -146,6 +172,86 @@ impl WhatsAppService {
 
     pub async fn current_qr(&self) -> Option<String> {
         self.current_qr.read().await.clone()
+    }
+
+    pub async fn list_groups(&self, query: Option<&str>) -> Result<Vec<GroupSummary>, AppError> {
+        let mut groups: Vec<_> = self
+            .participating_groups()
+            .await?
+            .into_iter()
+            .map(|(jid, metadata)| GroupSummary {
+                id: jid.to_string(),
+                name: metadata.subject,
+                size: metadata.size.or(Some(metadata.participants.len() as u32)),
+            })
+            .filter(|group| matches_group_query(&group.name, query))
+            .collect();
+        groups.sort_by(|left, right| {
+            left.name
+                .to_lowercase()
+                .cmp(&right.name.to_lowercase())
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        Ok(groups)
+    }
+
+    pub async fn list_observers(&self) -> Vec<Observer> {
+        self.observers.list().await
+    }
+
+    pub async fn upsert_observer(
+        &self,
+        group_id: String,
+        url: String,
+        bearer_token: String,
+    ) -> Result<Observer, AppError> {
+        let group_id = parse_group_id(&group_id)?;
+        validate_webhook_url(&url)?;
+        validate_bearer_token(&bearer_token)?;
+        self.ensure_participating_group(&group_id).await?;
+        self.observers
+            .upsert(Observer {
+                group_id,
+                url: url.trim().to_owned(),
+                bearer_token,
+            })
+            .await
+    }
+
+    pub async fn delete_observer(&self, group_id: &str) -> Result<Observer, AppError> {
+        let group_id = parse_group_id(group_id)?;
+        self.observers.remove(&group_id).await
+    }
+
+    async fn participating_groups(
+        &self,
+    ) -> Result<HashMap<Jid, whatsapp_rust::GroupMetadata>, AppError> {
+        if !self.client.is_connected() {
+            return Err(AppError::WhatsAppNotConnected);
+        }
+        self.client
+            .groups()
+            .get_participating()
+            .await
+            .map_err(|error| {
+                error!(error = %error, "Failed to list participating WhatsApp groups");
+                AppError::WhatsAppQueryFailed
+            })
+    }
+
+    async fn ensure_participating_group(&self, group_id: &str) -> Result<(), AppError> {
+        let jid: Jid = group_id
+            .parse()
+            .map_err(|_| AppError::InvalidRequest("Invalid group id"))?;
+        if !jid.is_group() {
+            return Err(AppError::InvalidRequest("Invalid group id"));
+        }
+        let groups = self.participating_groups().await?;
+        if groups.contains_key(&jid) {
+            Ok(())
+        } else {
+            Err(AppError::GroupNotFound)
+        }
     }
 
     pub async fn send_text(&self, phone: String, message: String) -> Result<String, AppError> {

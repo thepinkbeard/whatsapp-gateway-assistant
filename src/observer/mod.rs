@@ -1,0 +1,22 @@
+mod store;
+mod validate;
+mod webhook;
+
+pub use store::{Observer, ObserverStore, mask_bearer_token, observer_store_path};
+pub use validate::{
+    inbound_text, matches_group_query, parse_group_id, validate_bearer_token, validate_webhook_url,
+};
+pub use webhook::dispatch_if_watched;
+
+use std::sync::Arc;
+
+use reqwest::Client;
+
+/// Shared HTTP client used to POST inbound group messages to registered endpoints.
+pub fn webhook_http_client() -> reqwest::Result<Client> {
+    Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+}
+
+pub type SharedObserverStore = Arc<ObserverStore>;
