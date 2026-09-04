@@ -8,7 +8,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::{DateTime, Utc};
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 use whatsapp_rust::prelude::*;
@@ -17,12 +16,8 @@ use crate::{
     error::AppError,
     observer::{
         Observer, ObserverStore, SharedObserverStore, dispatch_if_watched, matches_group_query,
-        observer_store_path, parse_group_id, resolve_sender_phone, validate_bearer_token,
-        validate_webhook_url, webhook_http_client,
-    },
-    store::{
-        ChatSummary, ConversationIndex, MessageKind, classify_message, extract_history_messages,
-        parse_since,
+        observer_store_path, parse_group_id, validate_bearer_token, validate_webhook_url,
+        webhook_http_client,
     },
     whatsapp::client::{Client, Jid},
 };
@@ -34,7 +29,6 @@ pub struct WhatsAppService {
     current_qr: Arc<RwLock<Option<String>>>,
     tracked_messages: TrackedMessages,
     observers: SharedObserverStore,
-    conversations: ConversationIndex,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -74,9 +68,6 @@ impl WhatsAppService {
             Arc::new(ObserverStore::load(observer_store_path(database_path))?);
         let observers_for_messages = Arc::clone(&observers);
         let webhook_http = webhook_http_client()?;
-        let conversations = ConversationIndex::new();
-        let conversations_for_messages = conversations.clone();
-        let conversations_for_history = conversations.clone();
 
         let bot = Bot::builder()
             .with_backend(store)
@@ -152,43 +143,13 @@ impl WhatsAppService {
                     }
                 }
             })
-            .on_event_for(&[EventKind::HistorySync], move |event, _client| {
-                let conversations = conversations_for_history.clone();
-                async move {
-                    let Event::HistorySync(sync) = &*event else {
-                        return;
-                    };
-                    let sync = (**sync).clone();
-                    let extracted =
-                        match tokio::task::spawn_blocking(move || extract_history_messages(&sync))
-                            .await
-                        {
-                            Ok(messages) => messages,
-                            Err(error) => {
-                                warn!(error = %error, "Failed to join HistorySync ingest task");
-                                return;
-                            }
-                        };
-                    if extracted.is_empty() {
-                        return;
-                    }
-                    info!(
-                        messages = extracted.len(),
-                        "Ingested WhatsApp history sync into the in-memory index"
-                    );
-                    conversations.ingest_history(extracted).await;
-                }
-            })
             .on_logged_out(|_event| async move {
                 warn!("WhatsApp device was logged out");
             })
             .on_message(move |ctx| {
                 let observers = Arc::clone(&observers_for_messages);
                 let http = webhook_http.clone();
-                let conversations = conversations_for_messages.clone();
                 async move {
-                    let sender_phone = resolve_sender_phone(&ctx).await;
-                    conversations.ingest_live(&ctx, sender_phone).await;
                     dispatch_if_watched(&observers, &http, &ctx).await;
                 }
             })
@@ -201,7 +162,6 @@ impl WhatsAppService {
             current_qr,
             tracked_messages,
             observers,
-            conversations,
         };
         Ok((service, handle))
     }
@@ -295,146 +255,7 @@ impl WhatsAppService {
     }
 
     pub async fn send_text(&self, phone: String, message: String) -> Result<String, AppError> {
-        self.send_text_to(&phone, message).await
-    }
-
-    pub async fn send_text_to(&self, to: &str, message: String) -> Result<String, AppError> {
-        if message.trim().is_empty() {
-            return Err(AppError::InvalidRequest("Message must not be empty"));
-        }
-        let recipient = parse_destination(to)?;
-        self.send_to_jid(recipient, wa::Message::text(message.clone()), Some(message))
-            .await
-    }
-
-    pub async fn reply_text(
-        &self,
-        chat_id: &str,
-        message_id: &str,
-        message: String,
-    ) -> Result<String, AppError> {
-        if message.trim().is_empty() {
-            return Err(AppError::InvalidRequest("Message must not be empty"));
-        }
-        let quoted = self
-            .conversations
-            .get(chat_id, message_id)
-            .await
-            .ok_or_else(|| {
-                AppError::Unprocessable(
-                "Message not found in the in-memory index; it may have expired or never been seen"
-                    .to_owned(),
-            )
-            })?;
-        let recipient: Jid = chat_id
-            .parse()
-            .map_err(|_| AppError::InvalidRequest("Invalid chat id"))?;
-        let quoted_body = wa::Message::text(quoted.text.clone().unwrap_or_default());
-        let context = whatsapp_rust::proto_helpers::build_quote_context(
-            quoted.message_id.clone(),
-            quoted.sender_id.clone(),
-            &quoted_body,
-        );
-        self.send_to_jid(
-            recipient,
-            wa::Message::text_with_context(message.clone(), context),
-            Some(message),
-        )
-        .await
-    }
-
-    pub async fn find_chats(&self, query: &str) -> Result<Vec<ChatSummary>, AppError> {
-        let mut chats = self.conversations.find_chats(query).await;
-        if let Ok(groups) = self.list_groups(Some(query)).await {
-            for group in groups {
-                if chats.iter().any(|chat| chat.chat_id == group.id) {
-                    continue;
-                }
-                chats.push(ChatSummary {
-                    chat_id: group.id,
-                    name: group.name,
-                    is_group: true,
-                    last_timestamp: DateTime::from_timestamp(0, 0).unwrap_or(Utc::now()),
-                    last_from_me: true,
-                    last_text: None,
-                    last_kind: MessageKind::Other,
-                });
-            }
-        }
-        Ok(chats)
-    }
-
-    pub async fn recent_chats(&self, since: DateTime<Utc>) -> Vec<ChatSummary> {
-        self.conversations.recent_chats(since).await
-    }
-
-    pub async fn unanswered_chats(
-        &self,
-        since: DateTime<Utc>,
-        include_groups: bool,
-    ) -> Vec<ChatSummary> {
-        self.conversations
-            .unanswered_chats(since, include_groups)
-            .await
-    }
-
-    pub async fn chat_messages(
-        &self,
-        chat_id: &str,
-        since: Option<&str>,
-        limit: usize,
-        older: bool,
-    ) -> Result<serde_json::Value, AppError> {
-        let chat_id = chat_id.trim();
-        if chat_id.is_empty() {
-            return Err(AppError::InvalidRequest("chat_id must not be empty"));
-        }
-        let since = match since.map(str::trim).filter(|value| !value.is_empty()) {
-            None => None,
-            Some(value) => Some(parse_since(Some(value))?),
-        };
-        let mut older_fetch_requested = false;
-        if older {
-            older_fetch_requested = self.request_older_history(chat_id, limit as i32).await?;
-        }
-        let messages = self.conversations.messages(chat_id, since, limit).await;
-        Ok(serde_json::json!({
-            "chat_id": chat_id,
-            "older_fetch_requested": older_fetch_requested,
-            "messages": messages,
-        }))
-    }
-
-    async fn request_older_history(&self, chat_id: &str, count: i32) -> Result<bool, AppError> {
-        if !self.client.is_connected() {
-            return Err(AppError::WhatsAppNotConnected);
-        }
-        let Some(anchor) = self.conversations.oldest_in_chat(chat_id).await else {
-            return Ok(false);
-        };
-        let jid: Jid = chat_id
-            .parse()
-            .map_err(|_| AppError::InvalidRequest("Invalid chat id"))?;
-        match self
-            .client
-            .fetch_message_history(
-                &jid,
-                &anchor.message_id,
-                anchor.from_me,
-                anchor.timestamp.timestamp_millis(),
-                count.max(1),
-            )
-            .await
-        {
-            Ok(_) => {
-                info!(chat_id = %chat_id, "Requested on-demand message history from the phone");
-                Ok(true)
-            }
-            Err(error) => {
-                warn!(chat_id = %chat_id, error = %error, "On-demand history fetch failed");
-                Err(AppError::WhatsAppQueryFailed)
-            }
-        }
+        self.send_message(phone, wa::Message::text(message)).await
     }
 
     /// Sends a native interactive message whose button copies `copy_code` to
@@ -446,92 +267,55 @@ impl WhatsAppService {
         copy_code: String,
     ) -> Result<String, AppError> {
         let message = bold_copy_code(message, &copy_code);
-        self.send_to_jid(
-            parse_destination(&phone)?,
-            copy_code_message(message, copy_code),
-            None,
-        )
-        .await
+        self.send_message(phone, copy_code_message(message, copy_code))
+            .await
     }
 
-    async fn send_to_jid(
-        &self,
-        recipient: Jid,
-        message: wa::Message,
-        index_text: Option<String>,
-    ) -> Result<String, AppError> {
-        let destination = recipient.to_string();
+    async fn send_message(&self, phone: String, message: wa::Message) -> Result<String, AppError> {
+        let masked_phone = mask_phone(&phone);
         if !self.client.is_connected() {
-            warn!(to = %destination, "WhatsApp send rejected because it is disconnected");
+            warn!(phone = %masked_phone, "WhatsApp send rejected because it is disconnected");
             return Err(AppError::WhatsAppNotConnected);
         }
 
-        if recipient.is_pn() || recipient.is_lid() {
-            let label = if recipient.is_pn() {
-                mask_phone(&recipient.user)
-            } else {
-                destination.clone()
-            };
-            info!(to = %label, "WhatsApp message send requested");
-            let contact_results = self
-                .client
-                .contacts()
-                .is_on_whatsapp(std::slice::from_ref(&recipient))
-                .await
-                .map_err(|error| {
-                    error!(to = %label, error = %error, "WhatsApp contact verification failed");
-                    AppError::WhatsAppSendFailed
-                })?;
-            if !contact_results.iter().any(|result| result.is_registered) {
-                warn!(to = %label, "WhatsApp send rejected because recipient is not registered");
-                return Err(AppError::InvalidRequest(
-                    "Phone number is not registered on WhatsApp",
-                ));
-            }
-            info!(to = %label, "WhatsApp recipient verified");
-        } else if recipient.is_group() {
-            self.ensure_participating_group(&destination).await?;
-            info!(group_id = %destination, "WhatsApp group message send requested");
-        } else {
-            return Err(AppError::InvalidRequest("Unsupported destination"));
+        info!(phone = %masked_phone, "WhatsApp message send requested");
+        let recipient = Jid::pn(phone.clone());
+        let contact_results = self
+            .client
+            .contacts()
+            .is_on_whatsapp(std::slice::from_ref(&recipient))
+            .await
+            .map_err(|error| {
+                error!(phone = %masked_phone, error = %error, "WhatsApp contact verification failed");
+                AppError::WhatsAppSendFailed
+            })?;
+        if !contact_results.iter().any(|result| result.is_registered) {
+            warn!(phone = %masked_phone, "WhatsApp send rejected because recipient is not registered");
+            return Err(AppError::InvalidRequest(
+                "Phone number is not registered on WhatsApp",
+            ));
         }
+        info!(phone = %masked_phone, "WhatsApp recipient verified");
 
-        let tracked_label = if recipient.is_pn() {
-            mask_phone(&recipient.user)
-        } else {
-            destination.clone()
-        };
         let message_id = self.client.generate_message_id();
-        track_message(&self.tracked_messages, &message_id, &tracked_label).await;
+        track_message(&self.tracked_messages, &message_id, &masked_phone).await;
         let send_options = SendOptions::default().with_message_id(message_id.clone());
-        let (kind, classified_text) = classify_message(&message);
         match self
             .client
-            .send_message_with_options(recipient.clone(), message, send_options)
+            .send_message_with_options(recipient, message, send_options)
             .await
         {
             Ok(result) => {
                 info!(
                     message_id = %result.message_id,
-                    to = %destination,
+                    phone = %masked_phone,
                     "WhatsApp message submitted to WhatsApp"
                 );
-                let chat_name = self.conversations.chat_name(&destination).await;
-                self.conversations
-                    .ingest_outgoing(
-                        destination,
-                        result.message_id.clone(),
-                        recipient.is_group(),
-                        chat_name,
-                        index_text.or(classified_text),
-                        kind,
-                    )
-                    .await;
                 Ok(result.message_id)
             }
             Err(error) => {
                 self.tracked_messages.write().await.remove(&message_id);
-                error!(to = %destination, error = %error, "WhatsApp message send failed");
+                error!(phone = %masked_phone, error = %error, "WhatsApp message send failed");
                 if !self.client.is_connected() {
                     Err(AppError::WhatsAppNotConnected)
                 } else {
@@ -607,17 +391,6 @@ async fn track_message(tracked_messages: &TrackedMessages, message_id: &str, mas
     );
 }
 
-fn parse_destination(value: &str) -> Result<Jid, AppError> {
-    let value = value.trim();
-    if value.contains('@') {
-        value
-            .parse()
-            .map_err(|_| AppError::InvalidRequest("Invalid chat id"))
-    } else {
-        Ok(Jid::pn(normalize_phone(value)?))
-    }
-}
-
 pub fn normalize_phone(value: &str) -> Result<String, AppError> {
     let mut normalized = String::with_capacity(value.len());
     for character in value.chars() {
@@ -666,18 +439,13 @@ mod tests {
     use tokio::sync::RwLock;
 
     use super::{
-        TrackedMessages, bold_copy_code, copy_code_message, normalize_phone, parse_destination,
-        track_message,
+        TrackedMessages, bold_copy_code, copy_code_message, normalize_phone, track_message,
     };
-    use whatsapp_rust::wacore_binary::JidExt;
 
     #[test]
-    fn destination_accepts_phone_or_jid() {
-        let phone = parse_destination("+55 (51) 99999-9999").expect("phone");
-        assert_eq!(phone.to_string(), "5551999999999@s.whatsapp.net");
-        let group = parse_destination("120363021033254949@g.us").expect("group");
-        assert!(group.is_group());
-        assert!(parse_destination("not-a-jid").is_err());
+    fn normalizes_international_phone_formatting() {
+        let phone = normalize_phone("+55 (51) 99999-9999");
+        assert!(matches!(phone.as_deref(), Ok("5551999999999")));
     }
 
     #[test]

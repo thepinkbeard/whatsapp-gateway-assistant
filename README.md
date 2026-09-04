@@ -103,47 +103,6 @@ Os endpoints protegidos exigem `X-API-Key: <API_KEY>`.
 
 Exemplos prontos para a CLI do HTTPie estão em [`httpie/`](httpie/README.md).
 
-## MCP
-
-O gateway pode expor um servidor MCP Streamable HTTP em `/mcp`, no mesmo
-processo da API. A autenticação é **outra chave**: `Authorization: Bearer
-<MCP_AUTH_TOKEN>`. Não reutiliza `API_KEY`. Se `MCP_AUTH_TOKEN` estiver vazio,
-o endpoint não é montado. Se for igual a `API_KEY`, o processo recusa subir.
-
-O histórico de conversas **não** vai para o SQLite. O índice fica em RAM
-(mensagens ao vivo, envios deste processo e HistorySync quando o celular
-mandar), com TTL de 48h e teto de 10 mil mensagens. Depois de um restart,
-"conversas de hoje" só funciona se o WhatsApp mandar um sync recente ou se
-novas mensagens chegarem.
-
-Tools:
-
-- `whatsapp_status` — sessão ligada?
-- `list_groups` — grupos da sessão
-- `find_chats` — busca por nome, telefone ou JID
-- `list_recent_chats` — atividade no período (`since`, padrão: hoje em America/Sao_Paulo)
-- `get_chat_messages` — corpo da conversa (`older=true` pede histórico extra ao celular)
-- `unanswered_chats` — última mensagem não é sua (DMs por padrão)
-- `send_text` — texto para telefone ou JID (DM/grupo)
-- `reply_text` — responde citando uma mensagem já vista no índice
-
-Cliente Cursor:
-
-```json
-{
-  "mcpServers": {
-    "whatsapp-gateway": {
-      "url": "https://whatsapp-gateway.pretonobran.co/mcp",
-      "headers": {
-        "Authorization": "Bearer <MCP_AUTH_TOKEN>"
-      }
-    }
-  }
-}
-```
-
-`MCP_ALLOWED_HOSTS` precisa incluir o hostname público (já vai no Compose).
-
 ## Docker
 
 ```bash
@@ -160,8 +119,8 @@ O workflow [deploy.yml](.github/workflows/deploy.yml) publica uma imagem para
 `linux/amd64`, compatível com o servidor atual, e faz o deploy pelo digest da
 imagem publicada, evitando a ambiguidade de uma tag `latest`. Antes do primeiro
 deploy, crie no servidor `/root/apps/whatsapp-gateway/.env`, usando
-`.env.example` como referência, defina uma `API_KEY` segura (e, se for usar
-o MCP, um `MCP_AUTH_TOKEN` diferente) e limite as permissões desse arquivo:
+`.env.example` como referência, defina uma `API_KEY` segura e limite as
+permissões desse arquivo:
 
 ```bash
 mkdir -p /root/apps/whatsapp-gateway
@@ -176,9 +135,9 @@ privilégios, ajuste esse caminho e as permissões no workflow antes do deploy.
 O servidor também deve possuir a rede Docker externa `proxy`, o Traefik nessa
 rede, e os nomes de `entrypoint` e `certresolver` configurados no Compose. A
 API não expõe porta diretamente no host: o acesso ocorre pelo Traefik.
-Como o domínio configurado é público, a API key e o `MCP_AUTH_TOKEN` (se
-habilitado) serão as barreiras de acesso até que você configure uma lista de
-IPs permitidos ou uma rede privada no Traefik.
+Como o domínio configurado é público, a API key será a única barreira de acesso
+até que você configure uma lista de IPs permitidos ou uma rede privada no
+Traefik.
 
 Configure estes secrets no repositório GitHub:
 
