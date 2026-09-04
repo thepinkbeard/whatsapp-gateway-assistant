@@ -1,9 +1,7 @@
 mod api;
 mod config;
 mod error;
-mod mcp;
 mod observer;
-mod store;
 mod whatsapp;
 
 use std::sync::Arc;
@@ -11,17 +9,13 @@ use std::sync::Arc;
 use axum::{
     Router,
     extract::State,
-    http::{HeaderMap, Request, StatusCode, header::AUTHORIZATION, header::HeaderName},
+    http::{HeaderMap, Request, StatusCode, header::HeaderName},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
 use config::Config;
-use mcp::WhatsAppMcp;
-use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
-use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use tokio::net::TcpListener;
-use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -32,9 +26,6 @@ pub struct AppState {
     api_key: Arc<str>,
     whatsapp: Arc<WhatsAppService>,
 }
-
-#[derive(Clone)]
-struct McpAuthToken(Arc<str>);
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -69,44 +60,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             state.api_key.clone(),
             require_api_key,
         ));
-    let mut app = Router::new()
+    let app = Router::new()
         .route("/health", get(api::health::health))
         .merge(protected)
-        .with_state(state.clone());
-
-    let cancellation = CancellationToken::new();
-    if let Some(mcp_token) = config.mcp_auth_token.clone() {
-        let mcp_whatsapp = Arc::clone(&state.whatsapp);
-        let mcp_service = StreamableHttpService::new(
-            move || Ok(WhatsAppMcp::new(Arc::clone(&mcp_whatsapp))),
-            LocalSessionManager::default().into(),
-            StreamableHttpServerConfig::default()
-                .with_cancellation_token(cancellation.child_token())
-                .with_allowed_hosts(config.mcp_allowed_hosts.clone()),
-        );
-        let mcp_router =
-            Router::new()
-                .nest_service("/mcp", mcp_service)
-                .layer(middleware::from_fn_with_state(
-                    McpAuthToken(Arc::from(mcp_token)),
-                    require_bearer,
-                ));
-        app = mcp_router.merge(app);
-        info!(
-            allowed_hosts = ?config.mcp_allowed_hosts,
-            "MCP HTTP ready at /mcp"
-        );
-    } else {
-        info!("MCP disabled because MCP_AUTH_TOKEN is empty");
-    }
-
+        .with_state(state);
     let listener = TcpListener::bind(address).await?;
     info!(host = %address.0, port = address.1, "HTTP API started");
     axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            cancellation.cancel();
-        })
+        .with_graceful_shutdown(shutdown_signal())
         .await?;
     info!("HTTP server stopped; shutting down WhatsApp client");
     whatsapp_handle.shutdown().await;
@@ -128,24 +89,6 @@ async fn require_api_key(
         axum::Json(serde_json::json!({ "error": "UNAUTHORIZED" })),
     )
         .into_response()
-}
-
-async fn require_bearer(
-    State(expected): State<McpAuthToken>,
-    request: Request<axum::body::Body>,
-    next: Next,
-) -> Result<Response, StatusCode> {
-    let header = request
-        .headers()
-        .get(AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
-    let expected = format!("Bearer {}", expected.0);
-    if header != expected {
-        warn!("Unauthorized MCP request rejected");
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    Ok(next.run(request).await)
 }
 
 fn has_valid_api_key(headers: &HeaderMap, api_key: &str) -> bool {
@@ -188,13 +131,13 @@ mod tests {
     use axum::{
         Router,
         body::Body,
-        http::{Request, StatusCode, header::AUTHORIZATION},
+        http::{Request, StatusCode},
         middleware,
         routing::get,
     };
     use tower::ServiceExt;
 
-    use super::{McpAuthToken, require_api_key, require_bearer};
+    use super::require_api_key;
 
     #[tokio::test]
     async fn api_key_middleware_rejects_missing_or_invalid_keys() {
@@ -226,48 +169,6 @@ mod tests {
                 Request::builder()
                     .uri("/protected")
                     .header("x-api-key", "correct-key")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(authorized.status(), StatusCode::NO_CONTENT);
-    }
-
-    #[tokio::test]
-    async fn bearer_middleware_rejects_missing_or_invalid_tokens() {
-        let app = Router::new()
-            .route("/mcp", get(|| async { StatusCode::NO_CONTENT }))
-            .layer(middleware::from_fn_with_state(
-                McpAuthToken(Arc::from("mcp-secret")),
-                require_bearer,
-            ));
-
-        let unauthorized = app
-            .clone()
-            .oneshot(Request::builder().uri("/mcp").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
-
-        let wrong_scheme = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/mcp")
-                    .header("x-api-key", "mcp-secret")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(wrong_scheme.status(), StatusCode::UNAUTHORIZED);
-
-        let authorized = app
-            .oneshot(
-                Request::builder()
-                    .uri("/mcp")
-                    .header(AUTHORIZATION, "Bearer mcp-secret")
                     .body(Body::empty())
                     .unwrap(),
             )
