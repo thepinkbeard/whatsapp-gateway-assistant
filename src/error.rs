@@ -22,21 +22,25 @@ pub enum AppError {
     ObserverNotFound,
     #[error("failed to persist observer configuration")]
     StorageFailed,
+    #[error("{0}")]
+    Unprocessable(String),
 }
 
 #[derive(Serialize)]
 struct ErrorBody<'a> {
     error: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    message: Option<&'a str>,
+    message: Option<String>,
 }
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let (status, error, message) = match self {
-            Self::InvalidRequest(message) => {
-                (StatusCode::BAD_REQUEST, "INVALID_REQUEST", Some(message))
-            }
+            Self::InvalidRequest(message) => (
+                StatusCode::BAD_REQUEST,
+                "INVALID_REQUEST",
+                Some(message.to_owned()),
+            ),
             Self::WhatsAppNotConnected => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "WHATSAPP_NOT_CONNECTED",
@@ -48,9 +52,12 @@ impl IntoResponse for AppError {
             Self::GroupNotFound => (
                 StatusCode::NOT_FOUND,
                 "GROUP_NOT_FOUND",
-                Some("Group is not in this WhatsApp session"),
+                Some("Group is not in this WhatsApp session".to_owned()),
             ),
             Self::ObserverNotFound => (StatusCode::NOT_FOUND, "OBSERVER_NOT_FOUND", None),
+            Self::Unprocessable(message) => {
+                (StatusCode::BAD_REQUEST, "INVALID_REQUEST", Some(message))
+            }
         };
         (status, Json(ErrorBody { error, message })).into_response()
     }
