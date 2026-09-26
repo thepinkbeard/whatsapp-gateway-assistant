@@ -8,7 +8,7 @@ on:
 jobs:
   docker-image-deploy:
     name: docker-image-deploy
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     outputs:
       image_digest: ${{ steps.build.outputs.digest }}
     permissions:
