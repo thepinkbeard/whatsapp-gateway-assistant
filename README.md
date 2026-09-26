@@ -99,6 +99,26 @@ faz `POST` no endpoint cadastrado com `Authorization: Bearer <token>`:
 do remetente; caso contrário vem `null`. `sender_id` continua sendo o JID
 original da mensagem.
 
+Se `INBOUND_WEBHOOK_URL` e `INBOUND_WEBHOOK_TOKEN` estiverem definidos, toda
+mensagem de texto recebida — conversa direta ou grupo — também é enviada para
+esse endpoint, com `Authorization: Bearer <token>`. Mensagens enviadas pela
+própria sessão (`from_me`) não disparam esse webhook. Os observers por grupo
+continuam independentes.
+
+```json
+{
+  "event": "inbound_message",
+  "message_id": "3EB0TEST",
+  "is_group": false,
+  "chat_id": "5551888888888@s.whatsapp.net",
+  "sender_id": "5551888888888@s.whatsapp.net",
+  "sender_phone": "5551888888888",
+  "sender_name": "Carlos",
+  "text": "preciso de ajuda",
+  "timestamp": "2026-09-02T11:00:00+00:00"
+}
+```
+
 Os endpoints protegidos exigem `X-API-Key: <API_KEY>`.
 
 Exemplos prontos para a CLI do HTTPie estão em [`httpie/`](httpie/README.md).

@@ -50,7 +50,7 @@ pub fn phone_from_jids(sender: &Jid, sender_alt: Option<&Jid>) -> Option<String>
         .map(|jid| jid.user.to_string())
 }
 
-async fn resolve_sender_phone(ctx: &MessageContext) -> Option<String> {
+pub(crate) async fn resolve_sender_phone(ctx: &MessageContext) -> Option<String> {
     if let Some(phone) =
         phone_from_jids(&ctx.info.source.sender, ctx.info.source.sender_alt.as_ref())
     {

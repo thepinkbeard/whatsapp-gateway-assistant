@@ -38,8 +38,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let config = Config::from_env()?;
     let address = (config.host, config.port);
-    let (whatsapp, whatsapp_handle) =
-        WhatsAppService::start(&config.whatsapp_database_path).await?;
+    let (whatsapp, whatsapp_handle) = WhatsAppService::start(
+        &config.whatsapp_database_path,
+        config.inbound_webhook.clone(),
+    )
+    .await?;
     let state = AppState {
         api_key: Arc::from(config.api_key),
         whatsapp: Arc::new(whatsapp),

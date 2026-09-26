@@ -11,13 +11,16 @@ use std::{
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 use whatsapp_rust::prelude::*;
+use whatsapp_rust::wacore::store::DevicePropsOverride;
+use whatsapp_rust::waproto::whatsapp::device_props::PlatformType;
 
 use crate::{
+    config::InboundWebhook,
     error::AppError,
     observer::{
-        Observer, ObserverStore, SharedObserverStore, dispatch_if_watched, matches_group_query,
-        observer_store_path, parse_group_id, validate_bearer_token, validate_webhook_url,
-        webhook_http_client,
+        Observer, ObserverStore, SharedObserverStore, dispatch_if_watched, dispatch_inbound,
+        matches_group_query, observer_store_path, parse_group_id, validate_bearer_token,
+        validate_webhook_url, webhook_http_client,
     },
     whatsapp::client::{Client, Jid},
 };
@@ -50,7 +53,10 @@ const TRACKED_MESSAGE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_TRACKED_MESSAGES: usize = 10_000;
 
 impl WhatsAppService {
-    pub async fn start(database_path: &Path) -> whatsapp_rust::anyhow::Result<(Self, BotHandle)> {
+    pub async fn start(
+        database_path: &Path,
+        inbound_webhook: Option<InboundWebhook>,
+    ) -> whatsapp_rust::anyhow::Result<(Self, BotHandle)> {
         if let Some(parent) = database_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -71,6 +77,11 @@ impl WhatsAppService {
 
         let bot = Bot::builder()
             .with_backend(store)
+            .with_device_props(
+                DevicePropsOverride::new()
+                    .with_os("macOS")
+                    .with_platform_type(PlatformType::CHROME),
+            )
             .on_qr_code(move |code, _timeout| {
                 let current_qr = Arc::clone(&qr_for_callback);
                 async move {
@@ -149,8 +160,10 @@ impl WhatsAppService {
             .on_message(move |ctx| {
                 let observers = Arc::clone(&observers_for_messages);
                 let http = webhook_http.clone();
+                let inbound_webhook = inbound_webhook.clone();
                 async move {
                     dispatch_if_watched(&observers, &http, &ctx).await;
+                    dispatch_inbound(&http, inbound_webhook.as_ref(), &ctx).await;
                 }
             })
             .build()
