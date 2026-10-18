@@ -10,6 +10,19 @@ pub struct MessageRequest {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct ButtonRequest {
+    pub id: String,
+    pub title: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ButtonsMessageRequest {
+    pub to: String,
+    pub message: String,
+    pub buttons: Vec<ButtonRequest>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct CodeMessageRequest {
     pub to: String,
     pub message: String,
@@ -41,6 +54,37 @@ pub async fn send_message(
     }))
 }
 
+pub async fn send_buttons_message(
+    State(state): State<AppState>,
+    request: Result<Json<ButtonsMessageRequest>, JsonRejection>,
+) -> Result<Json<MessageResponse>, AppError> {
+    let request = request
+        .map_err(|_| AppError::InvalidRequest("Invalid JSON body"))?
+        .0;
+    let phone = normalize_phone(&request.to)?;
+    if request.message.trim().is_empty() {
+        return Err(AppError::InvalidRequest("Message must not be empty"));
+    }
+    validate_buttons(&request.buttons)?;
+
+    let message_id = state
+        .whatsapp
+        .send_buttons(
+            phone,
+            request.message,
+            request
+                .buttons
+                .into_iter()
+                .map(|button| (button.id, button.title))
+                .collect(),
+        )
+        .await?;
+    Ok(Json(MessageResponse {
+        success: true,
+        message_id,
+    }))
+}
+
 pub async fn send_code_message(
     State(state): State<AppState>,
     request: Result<Json<CodeMessageRequest>, JsonRejection>,
@@ -64,6 +108,28 @@ pub async fn send_code_message(
     }))
 }
 
+fn validate_buttons(buttons: &[ButtonRequest]) -> Result<(), AppError> {
+    if buttons.is_empty() || buttons.len() > 3 {
+        return Err(AppError::InvalidRequest("Send one to three buttons"));
+    }
+    for button in buttons {
+        let id = button.id.trim();
+        let title = button.title.trim();
+        if id.is_empty()
+            || id.len() > 256
+            || !id.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+            })
+        {
+            return Err(AppError::InvalidRequest("Invalid button id"));
+        }
+        if title.is_empty() || title.chars().count() > 20 {
+            return Err(AppError::InvalidRequest("Invalid button title"));
+        }
+    }
+    Ok(())
+}
+
 fn validate_copy_code(value: &str) -> Result<(), AppError> {
     if value.trim().is_empty() {
         return Err(AppError::InvalidRequest("Copy code must not be empty"));
@@ -80,7 +146,7 @@ fn validate_copy_code(value: &str) -> Result<(), AppError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MessageRequest, validate_copy_code};
+    use super::{ButtonRequest, MessageRequest, validate_buttons, validate_copy_code};
     use crate::whatsapp::service::normalize_phone;
 
     #[test]
@@ -90,6 +156,36 @@ mod tests {
             message: "   ".to_owned(),
         };
         assert!(request.message.trim().is_empty());
+    }
+
+    #[test]
+    fn buttons_require_a_short_title_and_a_stable_id() {
+        let ok = vec![
+            ButtonRequest {
+                id: "accept".to_owned(),
+                title: "Vou atender".to_owned(),
+            },
+            ButtonRequest {
+                id: "handoff".to_owned(),
+                title: "Chamar outro".to_owned(),
+            },
+        ];
+        assert!(validate_buttons(&ok).is_ok());
+        assert!(validate_buttons(&[]).is_err());
+        assert!(
+            validate_buttons(&[ButtonRequest {
+                id: "accept".to_owned(),
+                title: "Iniciarei o atendimento".to_owned(),
+            }])
+            .is_err()
+        );
+        assert!(
+            validate_buttons(&[ButtonRequest {
+                id: "bad id".to_owned(),
+                title: "Vou atender".to_owned(),
+            }])
+            .is_err()
+        );
     }
 
     #[test]

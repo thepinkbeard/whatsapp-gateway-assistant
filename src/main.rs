@@ -49,6 +49,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let protected = Router::new()
         .route("/message", post(api::messages::send_message))
+        .route(
+            "/message/buttons",
+            post(api::messages::send_buttons_message),
+        )
         .route("/message/code", post(api::messages::send_code_message))
         .route("/whatsapp/status", get(api::whatsapp::status))
         .route("/whatsapp/qr", get(api::whatsapp::qr_code))

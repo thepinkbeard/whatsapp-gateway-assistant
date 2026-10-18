@@ -26,6 +26,21 @@ Na primeira inicialização, consulte `GET /whatsapp/qr` com `X-API-Key` para ob
   }
   ```
 
+  `POST /message/buttons` — protegido; envia uma mensagem interativa com até três respostas rápidas. O título de cada botão tem no máximo 20 caracteres:
+
+  ```json
+  {
+    "to": "5551999999999",
+    "message": "O servidor caiu",
+    "buttons": [
+      { "id": "accept", "title": "Vou atender" },
+      { "id": "handoff", "title": "Chamar outro" }
+    ]
+  }
+  ```
+
+  O toque volta no webhook de entrada como texto. O valor é o `id` do botão.
+
   `POST /message/code` — protegido; envia uma mensagem interativa com botão
   nativo **Copiar código**. O código é colocado em negrito automaticamente no
   texto quando aparece no campo `message`:
