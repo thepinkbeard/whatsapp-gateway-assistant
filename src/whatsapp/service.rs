@@ -273,6 +273,16 @@ impl WhatsAppService {
 
     /// Sends a native interactive message whose button copies `copy_code` to
     /// the recipient's clipboard. This is not a Meta Authentication template.
+    pub async fn send_buttons(
+        &self,
+        phone: String,
+        message: String,
+        buttons: Vec<(String, String)>,
+    ) -> Result<String, AppError> {
+        self.send_message(phone, quick_reply_message(message, buttons))
+            .await
+    }
+
     pub async fn send_copy_code(
         &self,
         phone: String,
@@ -336,6 +346,44 @@ impl WhatsAppService {
                 }
             }
         }
+    }
+}
+
+fn quick_reply_message(message: String, buttons: Vec<(String, String)>) -> wa::Message {
+    use wa::message::interactive_message::{
+        self, NativeFlowMessage, native_flow_message::NativeFlowButton,
+    };
+
+    let buttons = buttons
+        .into_iter()
+        .map(|(id, title)| {
+            let button_params = serde_json::json!({
+                "display_text": title,
+                "id": id,
+            })
+            .to_string();
+            NativeFlowButton {
+                name: Some("quick_reply".to_owned()),
+                button_params_json: Some(button_params),
+            }
+        })
+        .collect();
+
+    wa::Message {
+        interactive_message: MessageField::some(wa::message::InteractiveMessage {
+            body: MessageField::some(interactive_message::Body {
+                text: Some(message),
+            }),
+            interactive_message: Some(interactive_message::InteractiveMessage::NativeFlowMessage(
+                Box::new(NativeFlowMessage {
+                    buttons,
+                    message_params_json: Some("{}".to_owned()),
+                    message_version: Some(1),
+                }),
+            )),
+            ..Default::default()
+        }),
+        ..Default::default()
     }
 }
 
@@ -452,7 +500,8 @@ mod tests {
     use tokio::sync::RwLock;
 
     use super::{
-        TrackedMessages, bold_copy_code, copy_code_message, normalize_phone, track_message,
+        TrackedMessages, bold_copy_code, copy_code_message, normalize_phone, quick_reply_message,
+        track_message,
     };
 
     #[test]
@@ -489,6 +538,34 @@ mod tests {
                 .map(|message| message.masked_phone.as_str()),
             Some("55519*****565")
         ));
+    }
+
+    #[test]
+    fn quick_reply_message_contains_two_reply_buttons() {
+        let message = quick_reply_message(
+            "o servidor caiu".to_owned(),
+            vec![
+                ("accept".to_owned(), "Vou atender".to_owned()),
+                ("handoff".to_owned(), "Chamar outro".to_owned()),
+            ],
+        );
+        let interactive = message
+            .interactive_message
+            .as_option()
+            .expect("interactive message must be present");
+        let Some(whatsapp_rust::prelude::wa::message::interactive_message::InteractiveMessage::NativeFlowMessage(native_flow)) = interactive.interactive_message.as_ref() else {
+            panic!("native flow must be present");
+        };
+        assert_eq!(native_flow.buttons.len(), 2);
+        assert_eq!(native_flow.buttons[0].name.as_deref(), Some("quick_reply"));
+        assert_eq!(
+            native_flow.buttons[0].button_params_json.as_deref(),
+            Some(r#"{"display_text":"Vou atender","id":"accept"}"#)
+        );
+        assert_eq!(
+            native_flow.buttons[1].button_params_json.as_deref(),
+            Some(r#"{"display_text":"Chamar outro","id":"handoff"}"#)
+        );
     }
 
     #[test]

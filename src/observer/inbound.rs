@@ -54,7 +54,12 @@ pub async fn dispatch_inbound(
     if ctx.info.source.is_from_me {
         return;
     }
-    let Some(text) = inbound_text(ctx.message.text_content(), ctx.message.get_caption()) else {
+    let base = ctx.message.get_base_message();
+    let Some(text) = inbound_text(base.text_content(), base.get_caption())
+        .map(ToOwned::to_owned)
+        .or_else(|| button_reply_text(base))
+        .filter(|text| !text.trim().is_empty())
+    else {
         return;
     };
 
@@ -65,10 +70,77 @@ pub async fn dispatch_inbound(
         ctx.info.source.sender.to_string(),
         resolve_sender_phone(ctx).await,
         ctx.info.push_name.clone(),
-        text.to_owned(),
+        text,
         ctx.info.timestamp.to_rfc3339(),
     );
     dispatch_inbound_webhook(http.clone(), webhook.clone(), payload);
+}
+
+pub fn button_reply_text(message: &whatsapp_rust::prelude::wa::Message) -> Option<String> {
+    use whatsapp_rust::prelude::wa::message::{
+        buttons_response_message, interactive_response_message,
+    };
+
+    if let Some(response) = message.buttons_response_message.as_option() {
+        if let Some(id) = response
+            .selected_button_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            return Some(id.to_owned());
+        }
+        if let Some(buttons_response_message::Response::SelectedDisplayText(text)) =
+            response.response.as_ref()
+        {
+            let text = text.trim();
+            if !text.is_empty() {
+                return Some(text.to_owned());
+            }
+        }
+    }
+
+    if let Some(response) = message.interactive_response_message.as_option()
+        && let Some(
+            interactive_response_message::InteractiveResponseMessage::NativeFlowResponseMessage(
+                native,
+            ),
+        ) = response.interactive_response_message.as_ref()
+        && let Some(text) = native.params_json.as_deref().and_then(reply_from_params)
+    {
+        return Some(text);
+    }
+
+    if let Some(response) = message.interactive_response_message.as_option()
+        && let Some(body) = response.body.as_option()
+        && let Some(text) = body
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    {
+        return Some(text.to_owned());
+    }
+
+    None
+}
+
+fn reply_from_params(params: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(params).ok()?;
+    value
+        .get("id")
+        .and_then(|id| id.as_str())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            value
+                .get("display_text")
+                .and_then(|text| text.as_str())
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+        })
 }
 
 pub fn dispatch_inbound_webhook(
@@ -112,7 +184,7 @@ pub fn dispatch_inbound_webhook(
 
 #[cfg(test)]
 mod tests {
-    use super::build_inbound_payload;
+    use super::{build_inbound_payload, button_reply_text};
 
     #[test]
     fn serializes_a_direct_inbound_message() {
@@ -159,5 +231,54 @@ mod tests {
         assert_eq!(json["event"], "inbound_message");
         assert_eq!(json["is_group"], true);
         assert_eq!(json["sender_phone"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn button_reply_prefers_the_button_id() {
+        use whatsapp_rust::prelude::MessageField;
+        use whatsapp_rust::prelude::wa::message::ButtonsResponseMessage;
+
+        let message = whatsapp_rust::prelude::wa::Message {
+            buttons_response_message: MessageField::some(ButtonsResponseMessage {
+                selected_button_id: Some("accept".to_owned()),
+                response: Some(
+                    whatsapp_rust::prelude::wa::message::buttons_response_message::Response::SelectedDisplayText(
+                        "Vou atender".to_owned(),
+                    ),
+                ),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(button_reply_text(&message).as_deref(), Some("accept"));
+    }
+
+    #[test]
+    fn native_flow_reply_reads_the_id_from_params() {
+        use whatsapp_rust::prelude::MessageField;
+        use whatsapp_rust::prelude::wa::message::interactive_response_message::{
+            InteractiveResponseMessage, NativeFlowResponseMessage,
+        };
+
+        let message = whatsapp_rust::prelude::wa::Message {
+            interactive_response_message: MessageField::some(
+                whatsapp_rust::prelude::wa::message::InteractiveResponseMessage {
+                    interactive_response_message: Some(
+                        InteractiveResponseMessage::NativeFlowResponseMessage(Box::new(
+                            NativeFlowResponseMessage {
+                                name: Some("quick_reply".to_owned()),
+                                params_json: Some(
+                                    r#"{"display_text":"Chamar outro","id":"handoff"}"#.to_owned(),
+                                ),
+                                version: Some(1),
+                            },
+                        )),
+                    ),
+                    ..Default::default()
+                },
+            ),
+            ..Default::default()
+        };
+        assert_eq!(button_reply_text(&message).as_deref(), Some("handoff"));
     }
 }
