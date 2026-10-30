@@ -283,6 +283,29 @@ impl WhatsAppService {
             .await
     }
 
+    pub async fn save_contact(
+        &self,
+        phone: String,
+        full_name: String,
+        first_name: String,
+    ) -> Result<(), AppError> {
+        let masked_phone = mask_phone(&phone);
+        if !self.client.is_connected() {
+            warn!(phone = %masked_phone, "WhatsApp contact rejected because it is disconnected");
+            return Err(AppError::WhatsAppNotConnected);
+        }
+        let recipient = Jid::pn(phone);
+        info!(phone = %masked_phone, "WhatsApp contact save requested");
+        self.client
+            .chat_actions()
+            .save_contact(&recipient, Some(full_name), Some(first_name), true)
+            .await
+            .map_err(|error| {
+                error!(phone = %masked_phone, error = %error, "WhatsApp contact save failed");
+                AppError::WhatsAppSendFailed
+            })
+    }
+
     pub async fn send_copy_code(
         &self,
         phone: String,

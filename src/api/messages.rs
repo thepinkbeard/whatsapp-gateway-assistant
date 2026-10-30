@@ -23,6 +23,13 @@ pub struct ButtonsMessageRequest {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct ContactRequest {
+    pub phone: String,
+    pub full_name: String,
+    pub first_name: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct CodeMessageRequest {
     pub to: String,
     pub message: String,
@@ -85,6 +92,26 @@ pub async fn send_buttons_message(
     }))
 }
 
+pub async fn save_contact(
+    State(state): State<AppState>,
+    request: Result<Json<ContactRequest>, JsonRejection>,
+) -> Result<Json<MessageResponse>, AppError> {
+    let request = request
+        .map_err(|_| AppError::InvalidRequest("Invalid JSON body"))?
+        .0;
+    let phone = normalize_phone(&request.phone)?;
+    let full_name = validate_contact_name(&request.full_name, 80)?;
+    let first_name = validate_contact_name(&request.first_name, 40)?;
+    state
+        .whatsapp
+        .save_contact(phone, full_name, first_name)
+        .await?;
+    Ok(Json(MessageResponse {
+        success: true,
+        message_id: String::new(),
+    }))
+}
+
 pub async fn send_code_message(
     State(state): State<AppState>,
     request: Result<Json<CodeMessageRequest>, JsonRejection>,
@@ -130,6 +157,16 @@ fn validate_buttons(buttons: &[ButtonRequest]) -> Result<(), AppError> {
     Ok(())
 }
 
+fn validate_contact_name(value: &str, max_chars: usize) -> Result<String, AppError> {
+    let name = value.trim();
+    let chars = name.chars().count();
+    if name.is_empty() || chars > max_chars || name.chars().any(|character| character.is_control())
+    {
+        return Err(AppError::InvalidRequest("Invalid contact name"));
+    }
+    Ok(name.to_owned())
+}
+
 fn validate_copy_code(value: &str) -> Result<(), AppError> {
     if value.trim().is_empty() {
         return Err(AppError::InvalidRequest("Copy code must not be empty"));
@@ -146,7 +183,9 @@ fn validate_copy_code(value: &str) -> Result<(), AppError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ButtonRequest, MessageRequest, validate_buttons, validate_copy_code};
+    use super::{
+        ButtonRequest, MessageRequest, validate_buttons, validate_contact_name, validate_copy_code,
+    };
     use crate::whatsapp::service::normalize_phone;
 
     #[test]
@@ -186,6 +225,17 @@ mod tests {
             }])
             .is_err()
         );
+    }
+
+    #[test]
+    fn contact_name_rejects_empty_and_control_characters() {
+        assert_eq!(
+            validate_contact_name(" Ana Silva ", 80).unwrap(),
+            "Ana Silva"
+        );
+        assert!(validate_contact_name("  ", 80).is_err());
+        assert!(validate_contact_name("Ana\nSilva", 80).is_err());
+        assert!(validate_contact_name("Ana", 2).is_err());
     }
 
     #[test]
