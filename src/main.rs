@@ -54,6 +54,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             post(api::messages::send_buttons_message),
         )
         .route("/message/code", post(api::messages::send_code_message))
+        .route("/contacts", post(api::messages::save_contact))
         .route("/whatsapp/status", get(api::whatsapp::status))
         .route("/whatsapp/qr", get(api::whatsapp::qr_code))
         .route("/groups", get(api::groups::list_groups))

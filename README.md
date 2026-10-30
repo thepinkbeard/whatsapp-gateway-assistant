@@ -57,6 +57,17 @@ Na primeira inicialização, consulte `GET /whatsapp/qr` com `X-API-Key` para ob
   Web. Não é um template oficial `AUTHENTICATION` da Meta, portanto a
   renderização pode variar entre clientes do WhatsApp.
 
+  `POST /contacts` — protegido; grava o nome na agenda da sessão e nos
+  aparelhos ligados, para o chat deixar de aparecer como contato desconhecido:
+
+  ```json
+  {
+    "phone": "5551999999999",
+    "full_name": "Ana Silva",
+    "first_name": "Ana"
+  }
+  ```
+
 - `GET /groups?q=` — protegido; lista os grupos em que a sessão participa.
   O parâmetro opcional `q` filtra pelo nome do grupo, sem diferenciar
   maiúsculas:
