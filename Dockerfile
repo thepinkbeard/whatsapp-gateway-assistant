@@ -14,7 +14,13 @@ RUN mkdir src \
 
 COPY src ./src
 
-RUN cargo build --release --locked
+# The previous step left an empty `fn main() {}` binary, and its mtime is newer
+# than the sources just copied. Cargo then prints "Finished" in under a second
+# and keeps that stub. Touch the sources and drop this package's artifacts so
+# the real binary is what gets published.
+RUN find src -type f -exec touch {} + \
+    && cargo clean -p whatsapp-api \
+    && cargo build --release --locked
 
 FROM debian:bookworm-slim
 
