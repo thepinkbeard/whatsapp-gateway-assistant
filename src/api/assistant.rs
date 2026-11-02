@@ -15,6 +15,8 @@ use crate::{
 pub struct AssistantMessageRequest {
     pub to: String,
     pub message: String,
+    #[serde(default)]
+    pub reply_to: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -40,7 +42,13 @@ pub async fn send_message(
     let request = request
         .map_err(|_| AppError::InvalidRequest("Invalid JSON body"))?
         .0;
-    let message_id = perform_send(&state, &request.to, &request.message).await?;
+    let message_id = perform_send(
+        &state,
+        &request.to,
+        &request.message,
+        request.reply_to.as_deref(),
+    )
+    .await?;
     Ok(Json(MessageResponse {
         success: true,
         message_id,
@@ -72,7 +80,12 @@ pub async fn close(
     Ok(Json(CloseResponse { closed }))
 }
 
-pub async fn perform_send(state: &AppState, to: &str, message: &str) -> Result<String, AppError> {
+pub async fn perform_send(
+    state: &AppState,
+    to: &str,
+    message: &str,
+    reply_to: Option<&str>,
+) -> Result<String, AppError> {
     let (store, settings) = require_personal(state)?;
     let phone = normalize_phone(to)?;
     if message.trim().is_empty() {
@@ -80,7 +93,11 @@ pub async fn perform_send(state: &AppState, to: &str, message: &str) -> Result<S
     }
     let message_id = state
         .whatsapp
-        .send_text(phone.clone(), message.to_owned())
+        .send_text(
+            phone.clone(),
+            message.to_owned(),
+            reply_to.map(str::to_owned),
+        )
         .await?;
     store
         .arm(phone, Utc::now(), to_chrono(settings.assistant_ttl))

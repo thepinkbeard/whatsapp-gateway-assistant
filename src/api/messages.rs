@@ -7,6 +7,8 @@ use crate::{AppState, error::AppError, whatsapp::service::normalize_phone};
 pub struct MessageRequest {
     pub to: String,
     pub message: String,
+    #[serde(default)]
+    pub reply_to: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -54,7 +56,10 @@ pub async fn send_message(
         return Err(AppError::InvalidRequest("Message must not be empty"));
     }
 
-    let message_id = state.whatsapp.send_text(phone, request.message).await?;
+    let message_id = state
+        .whatsapp
+        .send_text(phone, request.message, request.reply_to)
+        .await?;
     Ok(Json(MessageResponse {
         success: true,
         message_id,
@@ -193,6 +198,7 @@ mod tests {
         let request = MessageRequest {
             to: "5551999999999".to_owned(),
             message: "   ".to_owned(),
+            reply_to: None,
         };
         assert!(request.message.trim().is_empty());
     }

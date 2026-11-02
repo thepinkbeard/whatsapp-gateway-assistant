@@ -25,6 +25,7 @@ A pessoa respondeu no WhatsApp da Preto no Branco.
 - Se ela quer falar com o Leonardo, chame escalate_to_oncall com o telefone e um texto curto com o pedido nas palavras dela. O plantão abre o chamado, manda o alarme e a confirmação. Não avise você mesmo que o suporte foi acionado e não chame trigger_alarm.
 - Se ela não precisa, responda com educação por send_assistant_message e depois close_assistant_chat. Não abra chamado.
 - Se ficar ambíguo, pergunte uma vez, ainda por send_assistant_message, se ela precisa que você o chame agora.
+- Ao responder com send_assistant_message, passe o message_id dessa mensagem em reply_to para a resposta citar o que ela escreveu. No personal_unanswered não há mensagem da Preto no Branco para citar, então não mande reply_to.
 
 Não inicie esse fluxo com quem já está na whitelist do plantão. Não invente prazo de resposta. Não prometa que ele vai atender. Não repasse o conteúdo do WhatsApp particular a outras pessoas. Não escreva ao próprio Leonardo por esse fluxo.
 ```
