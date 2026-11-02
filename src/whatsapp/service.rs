@@ -3,14 +3,15 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tracing::{error, info, warn};
 use whatsapp_rust::prelude::*;
+use whatsapp_rust::proto_helpers::build_quote_context_with_info;
 use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::waproto::whatsapp::device_props::PlatformType;
 
@@ -19,8 +20,8 @@ use crate::{
     error::AppError,
     observer::{
         Observer, ObserverStore, SharedObserverStore, dispatch_if_watched, dispatch_inbound,
-        matches_group_query, observer_store_path, parse_group_id, validate_bearer_token,
-        validate_webhook_url, webhook_http_client,
+        matches_group_query, message_text, observer_store_path, parse_group_id,
+        resolve_sender_phone, validate_bearer_token, validate_webhook_url, webhook_http_client,
     },
     whatsapp::client::{Client, Jid},
 };
@@ -32,6 +33,7 @@ pub struct WhatsAppService {
     current_qr: Arc<RwLock<Option<String>>>,
     tracked_messages: TrackedMessages,
     observers: SharedObserverStore,
+    cues: ConversationCues,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -51,6 +53,32 @@ struct TrackedMessage {
 
 const TRACKED_MESSAGE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_TRACKED_MESSAGES: usize = 10_000;
+const TYPING_REFRESH: Duration = Duration::from_secs(20);
+const TYPING_LIMIT: Duration = Duration::from_secs(2 * 60);
+const MAX_QUOTES: usize = 2_000;
+
+#[derive(Clone)]
+struct ConversationCues {
+    quotes: Arc<RwLock<HashMap<String, StoredQuote>>>,
+    typing: Arc<Mutex<HashMap<String, TypingSession>>>,
+    typing_generation: Arc<AtomicU64>,
+}
+
+#[derive(Clone)]
+struct StoredQuote {
+    message_id: String,
+    sender_jid: String,
+    chat_jid: String,
+    text: String,
+    created_at: Instant,
+}
+
+struct TypingSession {
+    generation: u64,
+    chat_jid: String,
+    stop: Arc<AtomicBool>,
+    handle: tokio::task::JoinHandle<()>,
+}
 
 impl WhatsAppService {
     pub async fn start(
@@ -75,6 +103,8 @@ impl WhatsAppService {
             Arc::new(ObserverStore::load(observer_store_path(database_path))?);
         let observers_for_messages = Arc::clone(&observers);
         let webhook_http = webhook_http_client()?;
+        let cues = ConversationCues::new();
+        let cues_for_messages = cues.clone();
 
         let bot = Bot::builder()
             .with_backend(store)
@@ -163,7 +193,9 @@ impl WhatsAppService {
                 let http = webhook_http.clone();
                 let inbound_webhook = inbound_webhook.clone();
                 let assistant = assistant.clone();
+                let cues = cues_for_messages.clone();
                 async move {
+                    note_direct_message(&cues, &ctx).await;
                     dispatch_if_watched(&observers, &http, &ctx).await;
                     dispatch_inbound(&http, inbound_webhook.as_ref(), &ctx, assistant.as_ref())
                         .await;
@@ -178,6 +210,7 @@ impl WhatsAppService {
             current_qr,
             tracked_messages,
             observers,
+            cues,
         };
         Ok((service, handle))
     }
@@ -270,8 +303,14 @@ impl WhatsAppService {
         }
     }
 
-    pub async fn send_text(&self, phone: String, message: String) -> Result<String, AppError> {
-        self.send_message(phone, wa::Message::text(message)).await
+    pub async fn send_text(
+        &self,
+        phone: String,
+        message: String,
+        reply_to: Option<String>,
+    ) -> Result<String, AppError> {
+        let payload = self.quoted_or_plain(message, reply_to.as_deref()).await;
+        self.send_message(phone, payload).await
     }
 
     /// Sends a native interactive message whose button copies `copy_code` to
@@ -322,6 +361,7 @@ impl WhatsAppService {
 
     async fn send_message(&self, phone: String, message: wa::Message) -> Result<String, AppError> {
         let masked_phone = mask_phone(&phone);
+        self.cues.stop_typing(&self.client, &phone).await;
         if !self.client.is_connected() {
             warn!(phone = %masked_phone, "WhatsApp send rejected because it is disconnected");
             return Err(AppError::WhatsAppNotConnected);
@@ -373,6 +413,144 @@ impl WhatsAppService {
             }
         }
     }
+
+    async fn quoted_or_plain(&self, message: String, reply_to: Option<&str>) -> wa::Message {
+        let Some(reply_to) = reply_to.map(str::trim).filter(|id| !id.is_empty()) else {
+            return wa::Message::text(message);
+        };
+        let quote = self.cues.quotes.read().await.get(reply_to).cloned();
+        match quote.and_then(|quote| message_replying_to(message.clone(), &quote)) {
+            Some(quoted) => quoted,
+            None => {
+                warn!(
+                    reply_to,
+                    "Reply target was not available; sending without quote"
+                );
+                wa::Message::text(message)
+            }
+        }
+    }
+}
+
+impl ConversationCues {
+    fn new() -> Self {
+        Self {
+            quotes: Arc::new(RwLock::new(HashMap::new())),
+            typing: Arc::new(Mutex::new(HashMap::new())),
+            typing_generation: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    async fn remember_quote(&self, quote: StoredQuote) {
+        let mut quotes = self.quotes.write().await;
+        quotes.insert(quote.message_id.clone(), quote);
+        if quotes.len() <= MAX_QUOTES {
+            return;
+        }
+        let oldest = quotes
+            .iter()
+            .min_by_key(|(_, quote)| quote.created_at)
+            .map(|(id, _)| id.clone());
+        if let Some(id) = oldest {
+            quotes.remove(&id);
+        }
+    }
+
+    async fn begin_typing(&self, client: Arc<Client>, phone: String, chat: Jid) {
+        let generation = self.typing_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_for_task = Arc::clone(&stop);
+        let typing = Arc::clone(&self.typing);
+        let phone_for_task = phone.clone();
+        let chat_jid = chat.to_string();
+        let handle = tokio::spawn(async move {
+            let deadline = Instant::now() + TYPING_LIMIT;
+            loop {
+                if stop_for_task.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    break;
+                }
+                if client.chatstate().send_composing(&chat).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(TYPING_REFRESH).await;
+            }
+            if !stop_for_task.load(Ordering::Acquire) {
+                let _ = client.chatstate().send_paused(&chat).await;
+            }
+            let mut sessions = typing.lock().await;
+            if sessions
+                .get(&phone_for_task)
+                .is_some_and(|session| session.generation == generation)
+            {
+                sessions.remove(&phone_for_task);
+            }
+        });
+        let mut sessions = self.typing.lock().await;
+        if let Some(previous) = sessions.insert(
+            phone,
+            TypingSession {
+                generation,
+                chat_jid,
+                stop,
+                handle,
+            },
+        ) {
+            previous.stop.store(true, Ordering::Release);
+            previous.handle.abort();
+        }
+    }
+
+    async fn stop_typing(&self, client: &Client, phone: &str) {
+        let session = self.typing.lock().await.remove(phone);
+        let Some(session) = session else {
+            return;
+        };
+        session.stop.store(true, Ordering::Release);
+        session.handle.abort();
+        let Ok(chat) = session.chat_jid.parse::<Jid>() else {
+            return;
+        };
+        if let Err(error) = client.chatstate().send_paused(&chat).await {
+            warn!(error = %error, "WhatsApp typing indicator was not cleared");
+        }
+    }
+}
+
+async fn note_direct_message(cues: &ConversationCues, ctx: &MessageContext) {
+    if ctx.info.source.is_from_me || ctx.info.source.is_group {
+        return;
+    }
+    let Some(phone) = resolve_sender_phone(ctx).await else {
+        return;
+    };
+    let Ok(phone) = normalize_phone(&phone) else {
+        return;
+    };
+    if let Some(text) = message_text(&ctx.message) {
+        cues.remember_quote(StoredQuote {
+            message_id: ctx.info.id.clone(),
+            sender_jid: ctx.info.source.sender.to_string(),
+            chat_jid: ctx.info.source.chat.to_string(),
+            text,
+            created_at: Instant::now(),
+        })
+        .await;
+    }
+    cues.begin_typing(Arc::clone(&ctx.client), phone, ctx.info.source.chat.clone())
+        .await;
+}
+
+fn message_replying_to(text: String, quote: &StoredQuote) -> Option<wa::Message> {
+    let sender = quote.sender_jid.parse::<Jid>().ok()?;
+    let chat = quote.chat_jid.parse::<Jid>().ok()?;
+    let context = build_quote_context_with_info(
+        quote.message_id.clone(),
+        &sender,
+        &chat,
+        &chat,
+        &wa::Message::text(quote.text.clone()),
+    );
+    Some(wa::Message::text_with_context(text, context))
 }
 
 fn quick_reply_message(message: String, buttons: Vec<(String, String)>) -> wa::Message {
@@ -526,9 +704,58 @@ mod tests {
     use tokio::sync::RwLock;
 
     use super::{
-        TrackedMessages, bold_copy_code, copy_code_message, normalize_phone, quick_reply_message,
-        track_message,
+        StoredQuote, TrackedMessages, bold_copy_code, copy_code_message, message_replying_to,
+        normalize_phone, quick_reply_message, track_message,
     };
+    use crate::whatsapp::client::Jid;
+    use whatsapp_rust::prelude::MessageExt;
+
+    #[test]
+    fn quotes_the_stored_message() {
+        let jid = Jid::pn("5551999999999");
+        let quoted = message_replying_to(
+            "Entendido".to_owned(),
+            &StoredQuote {
+                message_id: "ABC".to_owned(),
+                sender_jid: jid.to_string(),
+                chat_jid: jid.to_string(),
+                text: "que hrs tu chega?".to_owned(),
+                created_at: std::time::Instant::now(),
+            },
+        )
+        .expect("quote");
+        let extended = quoted
+            .extended_text_message
+            .as_option()
+            .expect("extended text");
+        assert_eq!(extended.text.as_deref(), Some("Entendido"));
+        let context = extended.context_info.as_option().expect("context");
+        assert_eq!(context.stanza_id.as_deref(), Some("ABC"));
+        assert_eq!(
+            context.participant.as_deref(),
+            Some(jid.to_string().as_str())
+        );
+        let preview = context
+            .quoted_message
+            .as_option()
+            .and_then(|message| message.text_content());
+        assert_eq!(preview, Some("que hrs tu chega?"));
+    }
+
+    #[test]
+    fn drops_a_quote_when_the_sender_jid_is_invalid() {
+        let quoted = message_replying_to(
+            "oi".to_owned(),
+            &StoredQuote {
+                message_id: "ABC".to_owned(),
+                sender_jid: "not a jid".to_owned(),
+                chat_jid: Jid::pn("5551999999999").to_string(),
+                text: "oi".to_owned(),
+                created_at: std::time::Instant::now(),
+            },
+        );
+        assert!(quoted.is_none());
+    }
 
     #[test]
     fn normalizes_international_phone_formatting() {

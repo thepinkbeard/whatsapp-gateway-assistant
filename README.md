@@ -22,9 +22,12 @@ Na primeira inicialização, consulte `GET /whatsapp/qr` com `X-API-Key` para ob
   ```json
   {
     "to": "5551999999999",
-    "message": "Olá"
+    "message": "Olá",
+    "reply_to": "3EB0ABC"
   }
   ```
+
+  `reply_to` é opcional. Quando vem preenchido com o `message_id` de uma mensagem direta recebida por este processo, a resposta cita essa mensagem. Sem o campo, ou se o id já não estiver em memória, o texto sai sem citação.
 
   `POST /message/buttons` — protegido; envia uma mensagem interativa com até três respostas rápidas. O título de cada botão tem no máximo 20 caracteres:
 
