@@ -1,6 +1,6 @@
 # WhatsApp API
 
-Gateway HTTP pequeno para enviar mensagens de texto usando `whatsapp-rust` 0.7 e uma sessão SQLite persistida em `./data/whatsapp.db`.
+Gateway HTTP pequeno para enviar mensagens de texto usando `whatsapp-rust` 0.7 (a cópia em `third_party/whatsapp-rust` cifra uma cópia para os outros aparelhos da própria conta) e uma sessão SQLite persistida em `./data/whatsapp.db`.
 
 ## Executar localmente
 

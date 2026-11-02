@@ -3,6 +3,7 @@ FROM rust:1.94-bookworm AS builder
 WORKDIR /app
 
 COPY Cargo.toml Cargo.lock ./
+COPY third_party/whatsapp-rust ./third_party/whatsapp-rust
 
 # Compile dependencies in a layer that changes only when Cargo.toml or
 # Cargo.lock changes. The application source is copied afterwards, allowing
