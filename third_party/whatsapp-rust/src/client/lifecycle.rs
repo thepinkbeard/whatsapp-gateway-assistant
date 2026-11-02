@@ -1,5 +1,7 @@
 //! Client construction and connection lifecycle: connect, run, reconnect, shutdown.
 
+use std::collections::VecDeque;
+
 use super::*;
 
 /// Max groups with a cached resolved-device snapshot. LRU eviction covers
@@ -385,6 +387,7 @@ impl Client {
             connection_generation: Arc::new(AtomicU64::new(0)),
 
             recent_messages: cache_config.recent_messages.build_with_ttl(),
+            outbound_chat_by_message_id: std::sync::Mutex::new(VecDeque::new()),
 
             sender_key_device_cache: crate::sender_key_device_cache::SenderKeyDeviceCache::new(
                 &cache_config.sender_key_devices_cache,
