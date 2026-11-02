@@ -1,6 +1,8 @@
 mod api;
+mod assistant;
 mod config;
 mod error;
+mod mcp;
 mod observer;
 mod whatsapp;
 
@@ -19,12 +21,22 @@ use tokio::net::TcpListener;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use crate::whatsapp::service::WhatsAppService;
+use crate::{
+    assistant::{AssistantGate, AssistantStore, store_path},
+    config::{InboundWebhook, McpSettings, PersonalSettings},
+    observer::webhook_http_client,
+    whatsapp::{personal::PersonalSession, service::WhatsAppService},
+};
 
 #[derive(Clone)]
 pub struct AppState {
     api_key: Arc<str>,
     whatsapp: Arc<WhatsAppService>,
+    http: reqwest::Client,
+    personal: Option<Arc<PersonalSession>>,
+    assistant: Option<Arc<AssistantStore>>,
+    personal_settings: Option<PersonalSettings>,
+    inbound_webhook: Option<InboundWebhook>,
 }
 
 #[tokio::main]
@@ -38,16 +50,119 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let config = Config::from_env()?;
     let address = (config.host, config.port);
+    let http = webhook_http_client()?;
+    let personal_settings = config.personal.clone();
+    let mcp_settings = config.mcp.clone();
+    let assistant = match &personal_settings {
+        Some(settings) => Some(Arc::new(AssistantStore::load(store_path(
+            &settings.database_path,
+        ))?)),
+        None => None,
+    };
+    let assistant_gate = assistant.as_ref().map(|store| AssistantGate {
+        store: Arc::clone(store),
+        webhook: personal_settings
+            .as_ref()
+            .and_then(|settings| settings.webhook.clone()),
+        history: personal_settings
+            .as_ref()
+            .map(|settings| settings.history)
+            .unwrap_or_default(),
+    });
     let (whatsapp, whatsapp_handle) = WhatsAppService::start(
         &config.whatsapp_database_path,
         config.inbound_webhook.clone(),
+        assistant_gate,
     )
     .await?;
+    let personal = match personal_settings.clone() {
+        Some(settings) => {
+            let store = Arc::clone(
+                assistant
+                    .as_ref()
+                    .expect("personal session has an assistant store"),
+            );
+            match PersonalSession::start(
+                &settings.database_path,
+                store,
+                settings.history,
+                settings.silence,
+            )
+            .await
+            {
+                Ok((session, handle)) => Some((Arc::new(session), handle)),
+                Err(error) => {
+                    whatsapp_handle.shutdown().await;
+                    return Err(error.into());
+                }
+            }
+        }
+        None => None,
+    };
+    if personal_settings
+        .as_ref()
+        .is_some_and(|settings| settings.webhook.is_none())
+    {
+        info!("Personal WhatsApp session has no webhook; unanswered chats will not be sent");
+    }
+    let silence = match (
+        assistant.clone(),
+        personal_settings
+            .as_ref()
+            .and_then(|settings| settings.webhook.clone()),
+        personal_settings.as_ref(),
+    ) {
+        (Some(store), Some(webhook), Some(settings)) => {
+            let http = http.clone();
+            let history = settings.history;
+            let silence_minutes = settings.silence_minutes;
+            Some(tokio::spawn(async move {
+                assistant::run_silence_loop(store, http, webhook, history, silence_minutes).await;
+            }))
+        }
+        _ => None,
+    };
+    let (personal_session, personal_handle) = match personal {
+        Some((session, handle)) => (Some(session), Some(handle)),
+        None => (None, None),
+    };
     let state = AppState {
         api_key: Arc::from(config.api_key),
         whatsapp: Arc::new(whatsapp),
+        http,
+        personal: personal_session,
+        assistant,
+        personal_settings: personal_settings.clone(),
+        inbound_webhook: config.inbound_webhook.clone(),
     };
-    let protected = Router::new()
+    let protected = protected_router(personal_settings.is_some(), state.api_key.clone());
+    let mut app = Router::new()
+        .route("/health", get(api::health::health))
+        .merge(protected)
+        .with_state(state.clone());
+    if personal_settings.is_some() {
+        app = mount_mcp(app, state, mcp_settings);
+    }
+    let listener = TcpListener::bind(address).await?;
+    info!(host = %address.0, port = address.1, "HTTP API started");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    info!("HTTP server stopped; shutting down WhatsApp client");
+    if let Some(task) = silence {
+        task.abort();
+    }
+    whatsapp_handle.shutdown().await;
+    if let Some(handle) = personal_handle {
+        info!("Shutting down personal WhatsApp client");
+        handle.shutdown().await;
+    }
+    info!("WhatsApp client stopped");
+    Ok(())
+}
+
+fn protected_router(personal_enabled: bool, api_key: Arc<str>) -> Router<AppState> {
+    let router = Router::new()
         .route("/message", post(api::messages::send_message))
         .route(
             "/message/buttons",
@@ -63,24 +178,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             put(api::observers::upsert_observer)
                 .get(api::observers::list_observers)
                 .delete(api::observers::delete_observer),
-        )
-        .route_layer(middleware::from_fn_with_state(
-            state.api_key.clone(),
-            require_api_key,
-        ));
-    let app = Router::new()
-        .route("/health", get(api::health::health))
-        .merge(protected)
-        .with_state(state);
-    let listener = TcpListener::bind(address).await?;
-    info!(host = %address.0, port = address.1, "HTTP API started");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
-    info!("HTTP server stopped; shutting down WhatsApp client");
-    whatsapp_handle.shutdown().await;
-    info!("WhatsApp client stopped");
-    Ok(())
+        );
+    let router = if personal_enabled {
+        router
+            .route(
+                "/whatsapp/personal/status",
+                get(api::whatsapp::personal_status),
+            )
+            .route("/whatsapp/personal/qr", get(api::whatsapp::personal_qr))
+            .route("/assistant/message", post(api::assistant::send_message))
+            .route("/assistant/escalate", post(api::assistant::escalate))
+            .route("/assistant/close", post(api::assistant::close))
+    } else {
+        router
+    };
+    router.route_layer(middleware::from_fn_with_state(api_key, require_api_key))
+}
+
+fn mount_mcp(app: Router, state: AppState, mcp: Option<McpSettings>) -> Router {
+    let Some(mcp) = mcp else {
+        info!("Personal WhatsApp session enabled without MCP_TOKEN; assistant tools are HTTP only");
+        return app;
+    };
+    let token: Arc<str> = Arc::from(mcp.token);
+    let mcp_router = Router::new()
+        .nest_service("/mcp", mcp::mcp_service(state, mcp.allowed_hosts))
+        .layer(middleware::from_fn_with_state(token, require_bearer));
+    app.merge(mcp_router)
 }
 
 async fn require_api_key(
@@ -92,6 +216,28 @@ async fn require_api_key(
         return next.run(request).await;
     }
     warn!("Unauthorized API request rejected");
+    (
+        StatusCode::UNAUTHORIZED,
+        axum::Json(serde_json::json!({ "error": "UNAUTHORIZED" })),
+    )
+        .into_response()
+}
+
+async fn require_bearer(
+    State(token): State<Arc<str>>,
+    request: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let authorized = request
+        .headers()
+        .get(HeaderName::from_static("authorization"))
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|presented| presented.as_bytes() == token.as_bytes());
+    if authorized {
+        return next.run(request).await;
+    }
+    warn!("Unauthorized MCP request rejected");
     (
         StatusCode::UNAUTHORIZED,
         axum::Json(serde_json::json!({ "error": "UNAUTHORIZED" })),

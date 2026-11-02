@@ -1,3 +1,4 @@
+pub mod assistant;
 pub mod groups;
 pub mod health;
 pub mod messages;

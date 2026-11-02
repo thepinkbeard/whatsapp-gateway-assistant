@@ -1,0 +1,135 @@
+use rmcp::{
+    ErrorData as McpError,
+    handler::server::wrapper::Parameters,
+    model::{CallToolResult, ContentBlock},
+    schemars::JsonSchema,
+    tool, tool_handler, tool_router,
+    transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+    },
+};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::{AppState, api::assistant};
+
+#[derive(Clone)]
+pub struct GatewayMcp {
+    state: AppState,
+}
+
+impl GatewayMcp {
+    pub fn service(
+        state: AppState,
+        allowed_hosts: Vec<String>,
+    ) -> StreamableHttpService<Self, LocalSessionManager> {
+        let config = StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true);
+        let mut config = config;
+        config.allowed_hosts = allowed_hosts;
+        StreamableHttpService::new(
+            move || {
+                Ok(Self {
+                    state: state.clone(),
+                })
+            },
+            LocalSessionManager::default().into(),
+            config,
+        )
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SendAssistantParams {
+    /// Telefone com DDI. Só os dígitos importam.
+    to: String,
+    /// Texto enviado pelo WhatsApp da Preto no Branco.
+    message: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct EscalateParams {
+    /// Telefone que está em espera depois de send_assistant_message.
+    to: String,
+    /// Pedido da pessoa, nas palavras dela. O plantão recebe isso como mensagem de entrada.
+    text: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct CloseParams {
+    /// Telefone que deixa de ser desviado do plantão.
+    to: String,
+}
+
+#[tool_router]
+impl GatewayMcp {
+    #[tool(
+        description = "Envia uma mensagem pelo WhatsApp da Preto no Branco e passa a desviar a próxima resposta desse telefone para o assistente. Não envia pelo WhatsApp pessoal."
+    )]
+    async fn send_assistant_message(
+        &self,
+        Parameters(params): Parameters<SendAssistantParams>,
+    ) -> Result<CallToolResult, McpError> {
+        match assistant::perform_send(&self.state, &params.to, &params.message).await {
+            Ok(message_id) => {
+                json_ok(&json!({ "sent": true, "to": params.to, "message_id": message_id }))
+            }
+            Err(error) => tool_error(error.to_string()),
+        }
+    }
+
+    #[tool(
+        description = "Devolve a conversa ao plantão. Só funciona para um telefone que esteja em espera. O plantão abre o chamado, manda o alarme e a confirmação."
+    )]
+    async fn escalate_to_oncall(
+        &self,
+        Parameters(params): Parameters<EscalateParams>,
+    ) -> Result<CallToolResult, McpError> {
+        match assistant::perform_escalate(&self.state, &params.to, &params.text).await {
+            Ok(message_id) => {
+                json_ok(&json!({ "escalated": true, "to": params.to, "message_id": message_id }))
+            }
+            Err(error) => tool_error(error.to_string()),
+        }
+    }
+
+    #[tool(
+        description = "Encerra a espera do assistente sem abrir chamado. A próxima mensagem desse telefone na Preto no Branco volta a seguir o plantão."
+    )]
+    async fn close_assistant_chat(
+        &self,
+        Parameters(params): Parameters<CloseParams>,
+    ) -> Result<CallToolResult, McpError> {
+        match assistant::perform_close(&self.state, &params.to).await {
+            Ok(closed) => json_ok(&json!({ "closed": closed, "to": params.to })),
+            Err(error) => tool_error(error.to_string()),
+        }
+    }
+}
+
+#[tool_handler(
+    name = "whatsapp-gateway",
+    version = "0.1.0",
+    instructions = "Você também é o assistente pessoal do Leonardo no WhatsApp particular dele. Isso é separado do plantão da Preto no Branco. O WhatsApp pessoal é somente leitura: você nunca envia mensagem por ele. O evento personal_unanswered já esperou o silêncio (silence_minutes, em geral 15). Não espere de novo. messages é a conversa das últimas 24 horas, da mais antiga para a mais nova. from_me true é o Leonardo. Fale com a pessoa só pelo WhatsApp da Preto no Branco, usando send_assistant_message, escalate_to_oncall e close_assistant_chat. Não use send_whatsapp nem trigger_alarm do plantão neste fluxo. Chame a pessoa só se ela está esperando uma resposta dele e a última mensagem dela continua sem resposta. Não chame quando a conversa já encerrou, quando for propaganda, código ou automação, quando ele já tiver respondido, ou quando a mensagem não pede retorno. Se for chamar, use send_assistant_message uma vez, de forma educada e natural. Transmita que você é o assistente pessoal do Leonardo, que ele ainda não respondeu, e pergunte se a pessoa precisa falar com ele. Se houver agenda, diga apenas que ele está ocupado ou indisponível. É proibido informar em qual reunião ele está, com quem, horários, como está o dia, ou se existe compromisso com alguém. No evento assistant_reply, se ela quer falar com ele, chame escalate_to_oncall com o pedido nas palavras dela e não avise você mesmo que o suporte foi acionado. Se ela não precisa, responda com send_assistant_message e depois close_assistant_chat. Se ficar ambíguo, pergunte uma vez. Não inicie esse fluxo com quem já está na whitelist do plantão. Não invente prazo, não prometa que ele vai atender, não repasse o conteúdo do WhatsApp particular e não escreva ao próprio Leonardo por esse fluxo."
+)]
+impl rmcp::ServerHandler for GatewayMcp {}
+
+pub fn mcp_service(
+    state: AppState,
+    allowed_hosts: Vec<String>,
+) -> StreamableHttpService<GatewayMcp, LocalSessionManager> {
+    GatewayMcp::service(state, allowed_hosts)
+}
+
+fn json_ok(value: &impl serde::Serialize) -> Result<CallToolResult, McpError> {
+    let text = serde_json::to_string_pretty(value)
+        .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+    Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+}
+
+fn tool_error(message: impl Into<String>) -> Result<CallToolResult, McpError> {
+    Ok(CallToolResult::error(vec![ContentBlock::text(
+        message.into(),
+    )]))
+}

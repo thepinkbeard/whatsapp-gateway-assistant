@@ -56,6 +56,7 @@ impl WhatsAppService {
     pub async fn start(
         database_path: &Path,
         inbound_webhook: Option<InboundWebhook>,
+        assistant: Option<crate::assistant::AssistantGate>,
     ) -> whatsapp_rust::anyhow::Result<(Self, BotHandle)> {
         if let Some(parent) = database_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -161,9 +162,11 @@ impl WhatsAppService {
                 let observers = Arc::clone(&observers_for_messages);
                 let http = webhook_http.clone();
                 let inbound_webhook = inbound_webhook.clone();
+                let assistant = assistant.clone();
                 async move {
                     dispatch_if_watched(&observers, &http, &ctx).await;
-                    dispatch_inbound(&http, inbound_webhook.as_ref(), &ctx).await;
+                    dispatch_inbound(&http, inbound_webhook.as_ref(), &ctx, assistant.as_ref())
+                        .await;
                 }
             })
             .build()
@@ -496,7 +499,7 @@ pub fn normalize_phone(value: &str) -> Result<String, AppError> {
     Ok(normalized)
 }
 
-fn mask_phone(phone: &str) -> String {
+pub(crate) fn mask_phone(phone: &str) -> String {
     let visible_prefix = phone.chars().take(5).collect::<String>();
     let visible_suffix = phone
         .chars()

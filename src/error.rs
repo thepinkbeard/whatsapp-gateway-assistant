@@ -22,6 +22,14 @@ pub enum AppError {
     ObserverNotFound,
     #[error("failed to persist observer configuration")]
     StorageFailed,
+    #[error("personal WhatsApp session is not enabled")]
+    PersonalDisabled,
+    #[error("phone is not waiting on the assistant")]
+    NotPending,
+    #[error("inbound webhook is not configured")]
+    InboundWebhookMissing,
+    #[error("webhook was rejected")]
+    WebhookRejected,
 }
 
 #[derive(Serialize)]
@@ -51,6 +59,18 @@ impl IntoResponse for AppError {
                 Some("Group is not in this WhatsApp session"),
             ),
             Self::ObserverNotFound => (StatusCode::NOT_FOUND, "OBSERVER_NOT_FOUND", None),
+            Self::PersonalDisabled => (StatusCode::NOT_FOUND, "PERSONAL_DISABLED", None),
+            Self::NotPending => (
+                StatusCode::CONFLICT,
+                "NOT_PENDING",
+                Some("This phone is not waiting on the assistant"),
+            ),
+            Self::InboundWebhookMissing => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "INBOUND_WEBHOOK_MISSING",
+                None,
+            ),
+            Self::WebhookRejected => (StatusCode::BAD_GATEWAY, "WEBHOOK_REJECTED", None),
         };
         (status, Json(ErrorBody { error, message })).into_response()
     }

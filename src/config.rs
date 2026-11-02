@@ -1,4 +1,4 @@
-use std::{env, net::IpAddr, path::PathBuf};
+use std::{env, net::IpAddr, path::PathBuf, time::Duration};
 
 use thiserror::Error;
 
@@ -9,6 +9,26 @@ pub struct Config {
     pub api_key: String,
     pub whatsapp_database_path: PathBuf,
     pub inbound_webhook: Option<InboundWebhook>,
+    pub personal: Option<PersonalSettings>,
+    pub mcp: Option<McpSettings>,
+}
+
+/// Read-only personal WhatsApp session. Absent unless `PERSONAL_WHATSAPP_DATABASE_PATH` is set.
+#[derive(Clone, Debug)]
+pub struct PersonalSettings {
+    pub database_path: PathBuf,
+    pub webhook: Option<InboundWebhook>,
+    pub silence: Duration,
+    pub silence_minutes: u64,
+    pub history: Duration,
+    pub assistant_ttl: Duration,
+}
+
+/// MCP for the personal assistant tools. Absent unless `MCP_TOKEN` is set.
+#[derive(Clone, Debug)]
+pub struct McpSettings {
+    pub token: String,
+    pub allowed_hosts: Vec<String>,
 }
 
 /// Global inbound webhook. When set, every received text message is POSTed here.
@@ -30,6 +50,18 @@ pub enum ConfigError {
     InvalidInboundWebhookUrl,
     #[error("INBOUND_WEBHOOK_TOKEN must be set when INBOUND_WEBHOOK_URL is set")]
     MissingInboundWebhookToken,
+    #[error("PERSONAL_WEBHOOK_URL must be http or https")]
+    InvalidPersonalWebhookUrl,
+    #[error("PERSONAL_WEBHOOK_TOKEN must be set when PERSONAL_WEBHOOK_URL is set")]
+    MissingPersonalWebhookToken,
+    #[error("PERSONAL_SILENCE_MINUTES must be a positive integer")]
+    InvalidPersonalSilence,
+    #[error("PERSONAL_HISTORY_HOURS must be a positive integer")]
+    InvalidPersonalHistory,
+    #[error("PERSONAL_ASSISTANT_TTL_HOURS must be a positive integer")]
+    InvalidPersonalTtl,
+    #[error("MCP_ALLOWED_HOSTS must list at least one host")]
+    InvalidMcpHosts,
 }
 
 impl Config {
@@ -50,6 +82,8 @@ impl Config {
             env::var("INBOUND_WEBHOOK_URL").ok(),
             env::var("INBOUND_WEBHOOK_TOKEN").ok(),
         )?;
+        let personal = personal_from_env()?;
+        let mcp = mcp_from_env()?;
 
         Ok(Self {
             host,
@@ -59,8 +93,111 @@ impl Config {
                 .unwrap_or_else(|_| "./data/whatsapp.db".to_owned())
                 .into(),
             inbound_webhook,
+            personal,
+            mcp,
         })
     }
+}
+
+fn personal_from_env() -> Result<Option<PersonalSettings>, ConfigError> {
+    let Some(database_path) = optional_path("PERSONAL_WHATSAPP_DATABASE_PATH") else {
+        return Ok(None);
+    };
+    let silence_minutes = required_positive(
+        "PERSONAL_SILENCE_MINUTES",
+        15,
+        ConfigError::InvalidPersonalSilence,
+    )?;
+    let history_hours = required_positive(
+        "PERSONAL_HISTORY_HOURS",
+        24,
+        ConfigError::InvalidPersonalHistory,
+    )?;
+    let ttl_hours = required_positive(
+        "PERSONAL_ASSISTANT_TTL_HOURS",
+        24,
+        ConfigError::InvalidPersonalTtl,
+    )?;
+    let webhook = match inbound_webhook_from_parts(
+        env::var("PERSONAL_WEBHOOK_URL").ok(),
+        env::var("PERSONAL_WEBHOOK_TOKEN").ok(),
+    ) {
+        Ok(webhook) => webhook,
+        Err(ConfigError::InvalidInboundWebhookUrl) => {
+            return Err(ConfigError::InvalidPersonalWebhookUrl);
+        }
+        Err(ConfigError::MissingInboundWebhookToken) => {
+            return Err(ConfigError::MissingPersonalWebhookToken);
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(Some(PersonalSettings {
+        database_path,
+        webhook,
+        silence: Duration::from_secs(
+            silence_minutes
+                .checked_mul(60)
+                .ok_or(ConfigError::InvalidPersonalSilence)?,
+        ),
+        silence_minutes,
+        history: Duration::from_secs(
+            history_hours
+                .checked_mul(60 * 60)
+                .ok_or(ConfigError::InvalidPersonalHistory)?,
+        ),
+        assistant_ttl: Duration::from_secs(
+            ttl_hours
+                .checked_mul(60 * 60)
+                .ok_or(ConfigError::InvalidPersonalTtl)?,
+        ),
+    }))
+}
+
+fn mcp_from_env() -> Result<Option<McpSettings>, ConfigError> {
+    let Some(token) = optional_string("MCP_TOKEN") else {
+        return Ok(None);
+    };
+    let hosts =
+        env::var("MCP_ALLOWED_HOSTS").unwrap_or_else(|_| "localhost,127.0.0.1,[::1]".to_owned());
+    let allowed_hosts: Vec<String> = hosts
+        .split(',')
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if allowed_hosts.is_empty() {
+        return Err(ConfigError::InvalidMcpHosts);
+    }
+    Ok(Some(McpSettings {
+        token,
+        allowed_hosts,
+    }))
+}
+
+fn optional_path(name: &str) -> Option<PathBuf> {
+    optional_string(name).map(PathBuf::from)
+}
+
+fn optional_string(name: &str) -> Option<String> {
+    env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn positive_u64(name: &str, default: u64) -> Result<u64, ()> {
+    match optional_string(name) {
+        None => Ok(default),
+        Some(value) => value
+            .parse::<u64>()
+            .ok()
+            .filter(|value| *value > 0)
+            .ok_or(()),
+    }
+}
+
+fn required_positive(name: &str, default: u64, invalid: ConfigError) -> Result<u64, ConfigError> {
+    positive_u64(name, default).map_err(|_| invalid)
 }
 
 pub fn inbound_webhook_from_parts(
