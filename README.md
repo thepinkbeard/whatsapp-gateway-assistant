@@ -147,6 +147,59 @@ continuam independentes.
 
 Os endpoints protegidos exigem `X-API-Key: <API_KEY>`.
 
+## Sessão pessoal
+
+Com `PERSONAL_WHATSAPP_DATABASE_PATH`, o processo abre uma segunda sessão, só de leitura, em outro SQLite. O QR e o status dela ficam em `GET /whatsapp/personal/qr` e `GET /whatsapp/personal/status`. Os endpoints atuais continuam na sessão da Preto no Branco, e `POST /message` não coloca ninguém em espera.
+
+A sessão pessoal guarda só conversa direta, dos dois lados, pelas últimas `PERSONAL_HISTORY_HOURS` (padrão 24). Grupo, status e newsletter são ignorados. Se a outra pessoa escreve e ninguém responde por `PERSONAL_SILENCE_MINUTES` (padrão 15), a API faz `POST` em `PERSONAL_WEBHOOK_URL`:
+
+```json
+{
+  "event": "personal_unanswered",
+  "account": "personal",
+  "role": "secondary",
+  "chat_id": "5551888888888@s.whatsapp.net",
+  "sender_phone": "5551888888888",
+  "sender_name": "Ana",
+  "silence_minutes": 15,
+  "messages": [
+    {
+      "message_id": "B",
+      "from_me": false,
+      "sender_name": "Ana",
+      "text": "consegue falar agora?",
+      "timestamp": "2026-11-02T14:10:00Z"
+    }
+  ]
+}
+```
+
+`messages` vai da mais antiga para a mais nova e só inclui o que restou das últimas 24 horas. `from_me` true é a pessoa dona do aparelho. Esse webhook não usa `INBOUND_WEBHOOK_URL`. Sem `PERSONAL_WEBHOOK_URL`, a sessão pareia, mas o silêncio não dispara.
+
+O primeiro contato sai pela Preto no Branco, em `POST /assistant/message`:
+
+```json
+{ "to": "5551888888888", "message": "Oi, Ana. Sou o assistente do Leonardo." }
+```
+
+Isso envia pela sessão principal e segura o telefone por `PERSONAL_ASSISTANT_TTL_HOURS` (padrão 24). Enquanto a espera durar, a próxima mensagem direta desse número na Preto no Branco não vai para o plantão. Vai para `PERSONAL_WEBHOOK_URL` como `assistant_reply`, com o texto e o histórico pessoal da janela de 24 horas. Grupo e qualquer outro número seguem o webhook de sempre.
+
+`POST /assistant/escalate` só aceita um telefone em espera. Tira a espera e reenvia um `inbound_message` para `INBOUND_WEBHOOK_URL`, como se a pessoa tivesse escrito na Preto no Branco:
+
+```json
+{ "to": "5551888888888", "text": "preciso falar com ele agora" }
+```
+
+`POST /assistant/close` tira a espera sem avisar o plantão:
+
+```json
+{ "to": "5551888888888" }
+```
+
+A resposta é `{ "closed": true }` quando havia espera.
+
+Com `MCP_TOKEN`, as mesmas três ações existem em `POST /mcp` (`Authorization: Bearer <MCP_TOKEN>`), com os nomes `send_assistant_message`, `escalate_to_oncall` e `close_assistant_chat`. O host precisa estar em `MCP_ALLOWED_HOSTS`. Sem a sessão pessoal, o MCP não sobe. O prompt para o Grok está em [`docs/assistente-pessoal.md`](docs/assistente-pessoal.md).
+
 Exemplos prontos para a CLI do HTTPie estão em [`httpie/`](httpie/README.md).
 
 ## Docker

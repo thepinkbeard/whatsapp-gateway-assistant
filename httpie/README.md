@@ -27,6 +27,11 @@ Na raiz do repo:
 ./httpie/delete-group-observers.sh
 ./httpie/post-message.sh
 ./httpie/post-message-code.sh
+./httpie/get-whatsapp-personal-status.sh
+./httpie/get-whatsapp-personal-qr.sh
+./httpie/post-assistant-message.sh      # usa PHONE e MESSAGE
+./httpie/post-assistant-escalate.sh     # usa PHONE e MESSAGE
+./httpie/post-assistant-close.sh        # usa PHONE
 ```
 
 Fluxo típico do observador: listar grupos → copiar o `id` para `GROUP_ID` no `.env` → `put-group-observers.sh` → conferir com `get-group-observers.sh`.

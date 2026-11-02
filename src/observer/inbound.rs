@@ -1,10 +1,14 @@
+use chrono::{DateTime, Utc};
 use reqwest::Client;
 use serde::Serialize;
 use tracing::{info, warn};
 use whatsapp_rust::prelude::{MessageContext, MessageExt};
 
 use super::{inbound_text, webhook::resolve_sender_phone};
-use crate::config::InboundWebhook;
+use crate::{
+    assistant::{AssistantGate, HistoryMessage, spawn_webhook, to_chrono},
+    config::InboundWebhook,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct InboundMessagePayload {
@@ -43,23 +47,62 @@ pub fn build_inbound_payload(
     }
 }
 
+pub fn message_text(message: &whatsapp_rust::prelude::wa::Message) -> Option<String> {
+    let base = message.get_base_message();
+    inbound_text(base.text_content(), base.get_caption())
+        .map(ToOwned::to_owned)
+        .or_else(|| button_reply_text(base))
+        .filter(|text| !text.trim().is_empty())
+}
+
+/// A direct message is diverted only while the assistant is waiting on that phone.
+/// Groups, including button replies that arrive as group traffic, stay on the plantão path.
+pub fn should_divert(is_group: bool, pending: bool) -> bool {
+    !is_group && pending
+}
+
+pub fn synthetic_oncall_message(
+    phone: &str,
+    sender_name: &str,
+    text: &str,
+    now: DateTime<Utc>,
+) -> InboundMessagePayload {
+    let jid = format!("{phone}@s.whatsapp.net");
+    build_inbound_payload(
+        format!("assistant-{}-{phone}", now.timestamp_millis()),
+        false,
+        jid.clone(),
+        jid,
+        Some(phone.to_owned()),
+        sender_name.to_owned(),
+        text.to_owned(),
+        now.to_rfc3339(),
+    )
+}
+
+#[derive(Debug, Serialize)]
+pub struct AssistantReplyPayload {
+    pub event: &'static str,
+    pub account: &'static str,
+    pub role: &'static str,
+    pub message: InboundMessagePayload,
+    pub pending_phone: String,
+    pub personal_messages: Vec<HistoryMessage>,
+}
+
 pub async fn dispatch_inbound(
     http: &Client,
     webhook: Option<&InboundWebhook>,
     ctx: &MessageContext,
+    assistant: Option<&AssistantGate>,
 ) {
-    let Some(webhook) = webhook else {
+    if webhook.is_none() && assistant.is_none() {
         return;
-    };
+    }
     if ctx.info.source.is_from_me {
         return;
     }
-    let base = ctx.message.get_base_message();
-    let Some(text) = inbound_text(base.text_content(), base.get_caption())
-        .map(ToOwned::to_owned)
-        .or_else(|| button_reply_text(base))
-        .filter(|text| !text.trim().is_empty())
-    else {
+    let Some(text) = message_text(&ctx.message) else {
         return;
     };
 
@@ -73,6 +116,58 @@ pub async fn dispatch_inbound(
         text,
         ctx.info.timestamp.to_rfc3339(),
     );
+    if !payload.is_group
+        && let Some(assistant) = assistant
+        && let Some(phone) = payload.sender_phone.as_deref()
+    {
+        let pending = match assistant.store.is_pending(phone, Utc::now()).await {
+            Ok(pending) => pending,
+            Err(error) => {
+                warn!(error = %error, "Assistant pending check failed");
+                false
+            }
+        };
+        if should_divert(payload.is_group, pending) {
+            let personal_messages = match assistant
+                .store
+                .history_for_phone(phone, Utc::now(), to_chrono(assistant.history))
+                .await
+            {
+                Ok(messages) => messages,
+                Err(error) => {
+                    warn!(error = %error, "Personal history could not be loaded");
+                    Vec::new()
+                }
+            };
+            if let Some(webhook) = assistant.webhook.clone() {
+                let message_id = payload.message_id.clone();
+                let pending_phone = phone.to_owned();
+                spawn_webhook(
+                    http.clone(),
+                    webhook,
+                    AssistantReplyPayload {
+                        event: "assistant_reply",
+                        account: "primary",
+                        role: "primary",
+                        message: payload,
+                        pending_phone,
+                        personal_messages,
+                    },
+                    message_id,
+                );
+            } else {
+                warn!(
+                    message_id = %payload.message_id,
+                    "Assistant reply was kept off the on-call webhook because the personal webhook is unset"
+                );
+            }
+            return;
+        }
+    }
+
+    let Some(webhook) = webhook else {
+        return;
+    };
     dispatch_inbound_webhook(http.clone(), webhook.clone(), payload);
 }
 
@@ -184,7 +279,37 @@ pub fn dispatch_inbound_webhook(
 
 #[cfg(test)]
 mod tests {
-    use super::{build_inbound_payload, button_reply_text};
+    use chrono::DateTime;
+
+    use super::{
+        build_inbound_payload, button_reply_text, should_divert, synthetic_oncall_message,
+    };
+
+    #[test]
+    fn only_a_pending_direct_message_leaves_the_on_call_path() {
+        assert!(should_divert(false, true));
+        assert!(!should_divert(false, false));
+        assert!(!should_divert(true, true));
+    }
+
+    #[test]
+    fn synthetic_oncall_message_matches_the_plantao_inbound_shape() {
+        let now = DateTime::from_timestamp(1_762_000_000, 0).expect("time");
+        let payload = synthetic_oncall_message("5551888888888", "Ana", "preciso falar", now);
+        let json = serde_json::to_value(&payload).expect("json");
+        assert_eq!(json["event"], "inbound_message");
+        assert_eq!(json["is_group"], false);
+        assert_eq!(json["chat_id"], "5551888888888@s.whatsapp.net");
+        assert_eq!(json["sender_phone"], "5551888888888");
+        assert_eq!(json["sender_name"], "Ana");
+        assert_eq!(json["text"], "preciso falar");
+        assert!(
+            json["message_id"]
+                .as_str()
+                .unwrap()
+                .starts_with("assistant-")
+        );
+    }
 
     #[test]
     fn serializes_a_direct_inbound_message() {
