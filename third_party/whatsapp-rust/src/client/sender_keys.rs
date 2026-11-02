@@ -403,6 +403,7 @@ impl Client {
             // Share the serialized bytes via Arc so the cache and the DB task
             // hold the same buffer instead of memcpy-ing the whole message.
             let key = self.make_chat_message_id(to, id).await;
+            self.remember_outbound_chat(id, &key.chat);
             let chat_str = key.chat.to_string();
             let msg_id = key.id.clone();
             self.recent_messages
@@ -425,6 +426,7 @@ impl Client {
             // pass the caller's `id`, skipping make_chat_message_id's owned
             // ChatMessageId whose id.to_owned() would just be borrowed away.
             let chat = self.resolve_encryption_jid(to).await;
+            self.remember_outbound_chat(id, &chat);
             let chat_str = chat.to_string();
             if let Err(e) = self
                 .persistence_manager
@@ -435,6 +437,39 @@ impl Client {
                 log::warn!("Failed to store sent message to DB: {e}");
             }
         }
+    }
+
+    /// Remember which chat an outbound id belongs to. The primary phone's
+    /// retry receipt names the message but not the chat.
+    pub(crate) fn remember_outbound_chat(&self, message_id: &str, chat: &Jid) {
+        const CAP: usize = 128;
+        if message_id.is_empty() {
+            return;
+        }
+        let mut index = self
+            .outbound_chat_by_message_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = index.iter_mut().rev().find(|(id, _)| id == message_id) {
+            existing.1 = chat.clone();
+            return;
+        }
+        if index.len() >= CAP {
+            index.pop_front();
+        }
+        index.push_back((message_id.to_owned(), chat.clone()));
+    }
+
+    pub(crate) fn outbound_chat_for_message(&self, message_id: &str) -> Option<Jid> {
+        let index = self
+            .outbound_chat_by_message_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        index
+            .iter()
+            .rev()
+            .find(|(id, _)| id == message_id)
+            .map(|(_, chat)| chat.clone())
     }
 }
 
@@ -450,6 +485,18 @@ mod tests {
     // generation instead; this asserts the client cold path advances that
     // generation (and flips the device) so a warm send re-runs its target filter
     // and re-sends the now-cold device's SKDM.
+    #[tokio::test]
+    async fn outbound_chat_index_round_trips_the_latest_chat() {
+        let client = create_test_client().await;
+        let chat: Jid = "140535792717872@lid".parse().unwrap();
+        client.remember_outbound_chat("3EB0PRIMARY", &chat);
+        assert_eq!(
+            client.outbound_chat_for_message("3EB0PRIMARY").as_ref(),
+            Some(&chat)
+        );
+        assert!(client.outbound_chat_for_message("missing").is_none());
+    }
+
     #[tokio::test]
     async fn cold_mark_bumps_map_generation() {
         let client = create_test_client().await;

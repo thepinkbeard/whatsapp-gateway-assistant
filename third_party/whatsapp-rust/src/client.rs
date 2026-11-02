@@ -35,7 +35,7 @@ use anyhow::Result;
 use futures::FutureExt;
 #[cfg(test)]
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroU64;
 
 use wacore::xml::{DisplayableNode, DisplayableNodeRef};
@@ -1041,6 +1041,11 @@ pub struct Client {
     /// Cache for recent messages (serialized bytes) for retry functionality.
     /// Uses an in-process cache with TTL and max capacity for automatic eviction.
     pub(crate) recent_messages: Cache<ChatMessageId, Arc<Vec<u8>>>,
+
+    /// Chat each recent outbound id was filed under. The sent-message store is
+    /// keyed by chat, so a primary-phone retry that omits `recipient` cannot
+    /// find the conversation without this. Capped; oldest id is dropped.
+    pub(crate) outbound_chat_by_message_id: std::sync::Mutex<VecDeque<(String, Jid)>>,
 
     pub(crate) sender_key_device_cache: crate::sender_key_device_cache::SenderKeyDeviceCache,
 

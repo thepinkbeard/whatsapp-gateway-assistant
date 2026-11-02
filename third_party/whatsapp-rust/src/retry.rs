@@ -273,19 +273,24 @@ fn resolve_retry_chat_info(
         } else if is_peer {
             match recipient.as_ref() {
                 Some(r) => r.to_non_ad(),
-                None => {
-                    log::warn!("Ignoring peer device retry without recipient attr");
-                    return None;
-                }
+                // The primary phone omits `recipient` on the retry for a
+                // message it could not decrypt. The caller recovers the chat
+                // from the outbound id index; aborting here is what leaves
+                // the handset on "Waiting for this message" forever.
+                None => return None,
             }
         } else {
             from.to_non_ad()
         };
 
-        let requester = if from.device() == 0 && from.agent == 0 {
-            chat.clone()
-        } else {
+        // Device 0 on a normal DM is the chat itself, so the bare `from` and
+        // the chat are the same user. On a peer retry the chat was just
+        // replaced with the conversation partner: folding device 0 into that
+        // chat would resend to the partner and never answer the handset.
+        let requester = if is_peer || from.device() != 0 || from.agent != 0 {
             from.clone()
+        } else {
+            chat.clone()
         };
 
         Some(RetryChatInfo {
@@ -442,6 +447,43 @@ impl Client {
         .map_err(SendError::from_anyhow)
     }
 
+    /// A primary-phone retry often has no `recipient`. The chat is the one we
+    /// filed this message id under at send time. The requester stays the
+    /// handset (`from`), including device 0.
+    fn recover_peer_retry_without_recipient(
+        &self,
+        receipt: &Receipt,
+        message_id: &str,
+        own_pn: Option<&Jid>,
+        own_lid: Option<&Jid>,
+    ) -> Option<RetryChatInfo> {
+        let from = &receipt.source.chat;
+        if !is_own_account_jid(from, own_pn, own_lid) {
+            return None;
+        }
+        let Some(chat) = self.outbound_chat_for_message(message_id) else {
+            log::warn!(
+                "Ignoring peer device retry for {message_id} from {}: no recipient and no sent-message record",
+                from.observe()
+            );
+            return None;
+        };
+        let chat = chat.to_non_ad();
+        log::info!(
+            "Peer retry for {message_id} from {} omitted recipient; resending into {}",
+            from.observe(),
+            chat.observe()
+        );
+        Some(RetryChatInfo {
+            chat: chat.clone(),
+            requester: from.clone(),
+            original_from: from.clone(),
+            recipient: Some(chat),
+            is_bot: false,
+            is_fbid_bot_retry: false,
+        })
+    }
+
     /// Handle an inbound `<receipt type="retry">`.
     ///
     /// WA Web authorizes these through `isRetryEligible` (`WAWebApiMessageInfoStore`).
@@ -495,12 +537,21 @@ impl Client {
         }
 
         let device_snapshot = self.persistence_manager.get_device_snapshot();
-        let Some(mut info) = resolve_retry_chat_info(
+        let mut info = if let Some(info) = resolve_retry_chat_info(
             receipt,
             nr,
             device_snapshot.pn.as_ref(),
             device_snapshot.lid.as_ref(),
-        ) else {
+        ) {
+            info
+        } else if let Some(info) = self.recover_peer_retry_without_recipient(
+            receipt,
+            &message_id,
+            device_snapshot.pn.as_ref(),
+            device_snapshot.lid.as_ref(),
+        ) {
+            info
+        } else {
             return Ok(());
         };
         let route = match validate_retransmission(
@@ -1358,21 +1409,22 @@ impl Client {
             if let Some(session) = session {
                 let existing_reg_id = session.remote_registration_id()?;
                 if existing_reg_id != 0 && existing_reg_id != registration_id {
-                    // WhatsApp Web throws an error for peer device registration ID changes.
-                    // This is a security measure - peer devices should maintain consistent identity.
+                    // The handset is asking because the stored session cannot
+                    // decrypt. Refusing the new registration id leaves that
+                    // device on "Waiting for this message" forever. Install
+                    // the bundle it just sent, same as any other device.
                     if is_peer {
-                        return Err(anyhow::anyhow!(
+                        log::warn!(
                             "Registration ID changed for peer device {} (was {}, now {}). \
-                             This may indicate the device was reinstalled.",
-                            signal_address,
-                            existing_reg_id,
-                            registration_id
-                        ));
+                             Replacing the session so the handset can decrypt.",
+                            signal_address, existing_reg_id, registration_id
+                        );
+                    } else {
+                        info!(
+                            "Registration ID changed for {} (was {}, now {}). Session will be replaced.",
+                            signal_address, existing_reg_id, registration_id
+                        );
                     }
-                    info!(
-                        "Registration ID changed for {} (was {}, now {}). Session will be replaced.",
-                        signal_address, existing_reg_id, registration_id
-                    );
                 }
             }
         }
@@ -4371,6 +4423,29 @@ mod tests {
         // Requester is still our device
         assert_eq!(info.requester.user, our_pn.user);
         assert_eq!(info.requester.device(), 2);
+    }
+
+    #[test]
+    fn resolve_retry_chat_info_primary_phone_stays_the_requester() {
+        use wacore_binary::builder::NodeBuilder;
+
+        // Device 0 is the handset. The chat is the recipient, and the
+        // requester has to stay this phone — folding device 0 into the chat
+        // would resend the copy to the conversation partner.
+        let our_pn: Jid = "5551926361529@s.whatsapp.net".parse().unwrap();
+        let recipient: Jid = "555194645229@s.whatsapp.net".parse().unwrap();
+        let node = NodeBuilder::new("receipt")
+            .attr("recipient", "555194645229@s.whatsapp.net")
+            .build();
+        let receipt = make_test_receipt("5551926361529@s.whatsapp.net");
+
+        let info = resolve_retry_chat_info(&receipt, &node.as_node_ref(), Some(&our_pn), None);
+
+        assert_eq!(info.chat.user, recipient.user);
+        assert_eq!(info.chat.device(), 0);
+        assert_eq!(info.requester.user, our_pn.user);
+        assert_eq!(info.requester.device(), 0);
+        assert!(info.requester.is_same_user_as(&our_pn));
     }
 
     #[test]
