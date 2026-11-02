@@ -18,7 +18,13 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-whatsapp-rust = { version = "0.7", default-features = false, features = [
+# Local patch of whatsapp-rust 0.7.0. The published crate fans a
+# DeviceSentMessage out to this account's other devices, but encrypts it on
+# the LID address while the primary phone's ratchet still lives under the
+# phone-number address. This copy moves that ratchet first, stamps
+# peer_recipient_pn on LID DMs, and wraps own-device retries as
+# DeviceSentMessage. The existing session store is kept; no re-pair.
+whatsapp-rust = { path = "third_party/whatsapp-rust", default-features = false, features = [
     "sqlite-storage",
     "tokio-transport",
     "tokio-runtime",
