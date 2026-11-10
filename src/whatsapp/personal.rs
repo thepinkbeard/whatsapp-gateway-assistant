@@ -49,6 +49,7 @@ impl PersonalSession {
                     .with_os("macOS")
                     .with_platform_type(PlatformType::CHROME),
             )
+            .keep_phone_notifications()
             .on_qr_code(move |code, _timeout| {
                 let current_qr = Arc::clone(&qr_for_callback);
                 async move {
@@ -62,9 +63,13 @@ impl PersonalSession {
                 async move {
                     *current_qr.write().await = None;
                     if was_connected {
-                        info!("Personal WhatsApp reconnected");
+                        info!(
+                            "Personal WhatsApp reconnected; staying unavailable so the phone keeps notifications"
+                        );
                     } else {
-                        info!("Personal WhatsApp connected");
+                        info!(
+                            "Personal WhatsApp connected; staying unavailable so the phone keeps notifications"
+                        );
                     }
                 }
             })

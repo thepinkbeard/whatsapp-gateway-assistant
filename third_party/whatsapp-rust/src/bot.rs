@@ -676,6 +676,7 @@ pub struct BotBuilder<
     device_props_override: Option<DevicePropsOverride>,
     pair_code_options: Option<PairCodeOptions>,
     skip_history_sync: bool,
+    keep_phone_notifications: bool,
     initial_push_name: Option<String>,
     cache_config: CacheConfig,
     wanted_pre_key_count: Option<usize>,
@@ -705,6 +706,7 @@ impl BotBuilder<MissingBackend, DefaultTransportState, DefaultHttpState, Default
             device_props_override: None,
             pair_code_options: None,
             skip_history_sync: false,
+            keep_phone_notifications: false,
             initial_push_name: None,
             cache_config: CacheConfig::default(),
             wanted_pre_key_count: None,
@@ -738,6 +740,7 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
             device_props_override: self.device_props_override,
             pair_code_options: self.pair_code_options,
             skip_history_sync: self.skip_history_sync,
+            keep_phone_notifications: self.keep_phone_notifications,
             initial_push_name: self.initial_push_name,
             cache_config: self.cache_config,
             wanted_pre_key_count: self.wanted_pre_key_count,
@@ -1247,6 +1250,18 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
         self
     }
 
+    /// Stay unavailable after connect so the primary phone keeps notifications.
+    ///
+    /// A linked device that announces `available` makes WhatsApp suppress push
+    /// notifications on the phone. This sends `unavailable` instead (on connect,
+    /// reconnect, and when the push name arrives) and keeps delivery receipts
+    /// `inactive`. The socket still receives messages. Default is off, matching
+    /// WhatsApp Web.
+    pub fn keep_phone_notifications(mut self) -> Self {
+        self.keep_phone_notifications = true;
+        self
+    }
+
     /// Set how many one-time pre-keys are generated and uploaded per batch.
     ///
     /// Defaults to WA Web's UPLOAD_KEYS_COUNT (812). The value is clamped to the
@@ -1391,6 +1406,7 @@ impl BotBuilder<Provided, Provided, Provided, Provided> {
             .with_cache_config(self.cache_config)
             .with_custom_enc_handlers(self.custom_enc_handlers)
             .with_skip_history_sync(self.skip_history_sync)
+            .with_keep_phone_notifications(self.keep_phone_notifications)
             .with_background_saver_interval(std::time::Duration::from_secs(30));
         #[cfg(feature = "plugins")]
         let client_builder = client_builder
@@ -2031,6 +2047,43 @@ mod tests {
             .expect("Failed to build bot");
 
         assert!(!bot.client().skip_history_sync_enabled());
+    }
+
+    #[tokio::test]
+    async fn test_bot_builder_keep_phone_notifications() {
+        let backend = create_test_sqlite_backend().await;
+        let transport = TokioWebSocketTransportFactory::new();
+        let http_client = MockHttpClient;
+
+        let bot = Bot::builder()
+            .with_backend_arc(backend)
+            .with_transport_factory(transport)
+            .with_http_client(http_client)
+            .keep_phone_notifications()
+            .with_runtime(TokioRuntime)
+            .build()
+            .await
+            .expect("Failed to build bot with keep_phone_notifications");
+
+        assert!(bot.client().keep_phone_notifications_enabled());
+    }
+
+    #[tokio::test]
+    async fn test_bot_builder_default_announces_available() {
+        let backend = create_test_sqlite_backend().await;
+        let transport = TokioWebSocketTransportFactory::new();
+        let http_client = MockHttpClient;
+
+        let bot = Bot::builder()
+            .with_backend_arc(backend)
+            .with_transport_factory(transport)
+            .with_http_client(http_client)
+            .with_runtime(TokioRuntime)
+            .build()
+            .await
+            .expect("Failed to build bot");
+
+        assert!(!bot.client().keep_phone_notifications_enabled());
     }
 
     #[tokio::test]

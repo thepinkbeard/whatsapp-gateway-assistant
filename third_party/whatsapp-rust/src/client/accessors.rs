@@ -77,6 +77,22 @@ impl Client {
         self.skip_history_sync.load(Ordering::Relaxed)
     }
 
+    /// Keep the primary phone's push notifications while this companion is linked.
+    ///
+    /// Connect-time presence is then `unavailable`, and delivery receipts stay
+    /// `type="inactive"`. The socket still receives messages. Default is off,
+    /// which matches WhatsApp Web (`available`, active receipts, phone push
+    /// suppressed).
+    pub fn set_keep_phone_notifications(&self, enabled: bool) {
+        self.keep_phone_notifications
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Returns `true` when this companion stays unavailable so the phone notifies.
+    pub fn keep_phone_notifications_enabled(&self) -> bool {
+        self.keep_phone_notifications.load(Ordering::Relaxed)
+    }
+
     /// Set how many one-time pre-keys are generated per upload batch.
     ///
     /// Defaults to WA Web's UPLOAD_KEYS_COUNT (812). Call before connecting; it
@@ -447,7 +463,7 @@ impl Client {
         let client_clone = self.clone();
         self.runtime
             .spawn(Box::pin(async move {
-                if let Err(e) = client_clone.presence().set_available().await {
+                if let Err(e) = client_clone.send_connect_presence().await {
                     log::warn!("Failed to send presence after push name update: {:?}", e);
                 } else {
                     log::debug!("Sent presence after push name update.");

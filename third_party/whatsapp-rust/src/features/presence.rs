@@ -234,6 +234,22 @@ impl Client {
     pub fn presence(&self) -> Presence<'_> {
         Presence::new(self)
     }
+
+    /// Announce this companion after login.
+    ///
+    /// WhatsApp Web sends `available`, which activates delivery receipts and
+    /// suppresses push notifications on the primary phone.
+    /// [`Client::set_keep_phone_notifications`] sends `unavailable` instead, so
+    /// receipts stay `inactive` and the phone still notifies. Either way the
+    /// socket keeps receiving messages. Fails with [`PresenceError::PushNameEmpty`]
+    /// until a push name exists, matching the deferred WA Web send.
+    pub(crate) async fn send_connect_presence(&self) -> Result<(), PresenceError> {
+        if self.keep_phone_notifications_enabled() {
+            self.presence().set_unavailable().await
+        } else {
+            self.presence().set_available().await
+        }
+    }
 }
 
 #[cfg(test)]
@@ -274,6 +290,60 @@ mod tests {
                 .await
                 .expect("Failed to create test SqliteStore"),
         ) as Arc<dyn Backend>
+    }
+
+    /// `available` activates delivery receipts; `unavailable` puts them back.
+    /// The send itself fails with no socket, after the receipt mode is chosen.
+    #[tokio::test]
+    async fn connect_presence_follows_phone_notification_flag() {
+        let backend = create_test_backend().await;
+        let transport = TokioWebSocketTransportFactory::new();
+
+        let quiet = Bot::builder()
+            .with_backend_arc(backend)
+            .with_transport_factory(transport)
+            .with_http_client(MockHttpClient)
+            .with_runtime(TokioRuntime)
+            .keep_phone_notifications()
+            .build()
+            .await
+            .expect("Failed to build bot");
+        let client = quiet.client();
+        client
+            .persistence_manager()
+            .process_command(DeviceCommand::SetPushName("Test User".to_string()))
+            .await;
+        client.mark_receipts_active_on_presence();
+        assert!(client.receipts_are_active());
+
+        let result = client.send_connect_presence().await;
+        assert!(matches!(result, Err(PresenceError::Client(_))));
+        assert!(
+            !client.receipts_are_active(),
+            "unavailable presence must return receipts to inactive"
+        );
+
+        let online = Bot::builder()
+            .with_backend_arc(create_test_backend().await)
+            .with_transport_factory(TokioWebSocketTransportFactory::new())
+            .with_http_client(MockHttpClient)
+            .with_runtime(TokioRuntime)
+            .build()
+            .await
+            .expect("Failed to build bot");
+        let client = online.client();
+        client
+            .persistence_manager()
+            .process_command(DeviceCommand::SetPushName("Test User".to_string()))
+            .await;
+        assert!(!client.receipts_are_active());
+
+        let result = client.send_connect_presence().await;
+        assert!(matches!(result, Err(PresenceError::Client(_))));
+        assert!(
+            client.receipts_are_active(),
+            "default connect presence must activate delivery receipts"
+        );
     }
 
     /// Verifies WhatsApp Web behavior: presence deferred until pushname available.

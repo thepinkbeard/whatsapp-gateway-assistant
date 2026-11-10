@@ -2641,10 +2641,11 @@ impl Client {
                         .build(),
                 ));
 
-                // WhatsApp Web sends presence immediately when receiving pushname
+                // WhatsApp Web sends presence immediately when receiving pushname.
+                // A companion keeping phone notifications sends unavailable.
                 if old.is_empty() && !new_name.is_empty() {
                     debug!(target: "Client/AppState", "Sending presence after receiving initial pushname from app state sync");
-                    if let Err(e) = self.presence().set_available().await {
+                    if let Err(e) = self.send_connect_presence().await {
                         warn!(target: "Client/AppState", "Failed to send presence after pushname sync: {e:?}");
                     }
                 }
