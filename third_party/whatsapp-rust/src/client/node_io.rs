@@ -1541,9 +1541,11 @@ impl Client {
             } else {
                 // === Reconnection path ===
                 // Pushname is already known, send presence and Connected immediately.
+                // `available` is WhatsApp Web; a companion that must leave the
+                // phone's push alone sends `unavailable` instead.
                 let device_snapshot = client_clone.persistence_manager.get_device_snapshot();
                 if !device_snapshot.push_name.is_empty() {
-                    if let Err(e) = client_clone.presence().set_available().await {
+                    if let Err(e) = client_clone.send_connect_presence().await {
                         warn!("Failed to send initial presence: {e:?}");
                     } else {
                         debug!("Initial presence sent successfully.");

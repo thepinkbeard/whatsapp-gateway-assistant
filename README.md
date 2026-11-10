@@ -154,6 +154,8 @@ Os endpoints protegidos exigem `X-API-Key: <API_KEY>`.
 
 Com `PERSONAL_WHATSAPP_DATABASE_PATH`, o processo abre uma segunda sessão, só de leitura, em outro SQLite. O QR e o status dela ficam em `GET /whatsapp/personal/qr` e `GET /whatsapp/personal/status`. Os endpoints atuais continuam na sessão da Preto no Branco, e `POST /message` não coloca ninguém em espera.
 
+Essa sessão se anuncia indisponível. Ela continua recebendo as mensagens, e o telefone principal segue com as notificações. A sessão da Preto no Branco continua se anunciando disponível.
+
 A sessão pessoal guarda só conversa direta, dos dois lados, pelas últimas `PERSONAL_HISTORY_HOURS` (padrão 24). Grupo, status e newsletter são ignorados. Se a outra pessoa escreve e ninguém responde por `PERSONAL_SILENCE_MINUTES` (padrão 15), a API faz `POST` em `PERSONAL_WEBHOOK_URL`:
 
 ```json

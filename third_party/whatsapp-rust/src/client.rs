@@ -1321,6 +1321,11 @@ pub struct Client {
     /// or processed. Set via `BotBuilder::skip_history_sync()`.
     pub(crate) skip_history_sync: AtomicBool,
 
+    /// When true, connect-time presence is `unavailable` and delivery receipts
+    /// stay `inactive`, so the primary phone keeps push notifications.
+    /// Set via `BotBuilder::keep_phone_notifications()`.
+    pub(crate) keep_phone_notifications: AtomicBool,
+
     /// Number of one-time pre-keys generated per upload batch. Defaults to
     /// [`crate::prekeys::DEFAULT_WANTED_PRE_KEY_COUNT`]; set via
     /// [`BotBuilder::with_wanted_pre_key_count`] or [`Client::set_wanted_pre_key_count`].

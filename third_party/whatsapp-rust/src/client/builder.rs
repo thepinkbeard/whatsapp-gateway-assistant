@@ -114,6 +114,7 @@ pub struct ClientBuilder {
     custom_enc_handlers: HashMap<String, Arc<dyn EncHandler>>,
     inbound_durability_hook: Option<Arc<dyn InboundDurabilityHook>>,
     skip_history_sync: bool,
+    keep_phone_notifications: bool,
     wanted_pre_key_count: Option<usize>,
     resend_rate_limit: Option<(u32, u32)>,
     task_instrument: Option<Arc<dyn wacore::stats::TaskInstrument>>,
@@ -146,6 +147,7 @@ impl ClientBuilder {
             custom_enc_handlers: HashMap::new(),
             inbound_durability_hook: None,
             skip_history_sync: false,
+            keep_phone_notifications: false,
             wanted_pre_key_count: None,
             resend_rate_limit: None,
             task_instrument: None,
@@ -269,6 +271,11 @@ impl ClientBuilder {
 
     pub fn with_skip_history_sync(mut self, skip: bool) -> Self {
         self.skip_history_sync = skip;
+        self
+    }
+
+    pub fn with_keep_phone_notifications(mut self, keep: bool) -> Self {
+        self.keep_phone_notifications = keep;
         self
     }
 
@@ -521,6 +528,9 @@ impl ClientBuilder {
         }
         if self.skip_history_sync {
             client.set_skip_history_sync(true);
+        }
+        if self.keep_phone_notifications {
+            client.set_keep_phone_notifications(true);
         }
         if let Some(count) = self.wanted_pre_key_count {
             client.set_wanted_pre_key_count(count);
