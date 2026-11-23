@@ -217,14 +217,16 @@ docker compose up --build
 O Compose monta `./data` em `/app/data`, portanto a sessão WhatsApp e os
 webhooks de grupo sobreviverão à recriação do container.
 
-## Deploy com GitHub Actions e Traefik
+## Deploy
 
-O workflow [deploy.yml](.github/workflows/deploy.yml) publica uma imagem para
-`linux/amd64`, compatível com o servidor atual, e faz o deploy pelo digest da
-imagem publicada, evitando a ambiguidade de uma tag `latest`. Antes do primeiro
-deploy, crie no servidor `/root/apps/whatsapp-gateway/.env`, usando
-`.env.example` como referência, defina uma `API_KEY` segura e limite as
-permissões desse arquivo:
+O workflow [deploy.yml](.github/workflows/deploy.yml) publica uma imagem
+`linux/amd64` no Docker Hub, nas tags `latest` e o commit curto. Ele não entra
+no servidor.
+
+O compose de produção fica em `/root/apps/whatsapp-gateway` e aponta para
+`latest`. Um timer no servidor puxa essa tag, recria o container e chama
+`/health`. Se o health falhar, a imagem anterior volta a subir. O `.env` e o
+diretório `data` ficam só no servidor:
 
 ```bash
 mkdir -p /root/apps/whatsapp-gateway
@@ -232,23 +234,7 @@ install -m 600 /dev/null /root/apps/whatsapp-gateway/.env
 nano /root/apps/whatsapp-gateway/.env
 ```
 
-O workflow assume que `SERVER_USERNAME` tem permissão para escrever em
-`/root/apps/whatsapp-gateway` (normalmente, `root`). Se usar um usuário sem
-privilégios, ajuste esse caminho e as permissões no workflow antes do deploy.
-
-O servidor também deve possuir a rede Docker externa `proxy`, o Traefik nessa
-rede, e os nomes de `entrypoint` e `certresolver` configurados no Compose. A
-API não expõe porta diretamente no host: o acesso ocorre pelo Traefik.
-Como o domínio configurado é público, a API key será a única barreira de acesso
-até que você configure uma lista de IPs permitidos ou uma rede privada no
-Traefik.
-
-Configure estes secrets no repositório GitHub:
+Secrets do GitHub usados pelo workflow:
 
 - `DOCKER_USERNAME` e `DOCKER_PASSWORD` — use um token de acesso do Docker Hub
-  como senha, não a senha da conta;
-- `SERVER_IP`, `SERVER_USERNAME` e `SSH_PRIVATE_KEY`.
-
-`SSH_PRIVATE_KEY` deve conter a chave privada completa. A chave pública
-correspondente precisa estar em `~/.ssh/authorized_keys` do usuário definido
-em `SERVER_USERNAME` no servidor.
+  como senha, não a senha da conta.
