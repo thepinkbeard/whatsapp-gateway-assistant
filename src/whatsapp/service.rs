@@ -359,6 +359,43 @@ impl WhatsAppService {
             .await
     }
 
+    /// Encrypts and uploads an MP4 to WhatsApp's CDN, then sends it as a video
+    /// message with an optional caption.
+    pub async fn send_video(
+        &self,
+        phone: String,
+        video: Vec<u8>,
+        caption: Option<String>,
+    ) -> Result<String, AppError> {
+        let masked_phone = mask_phone(&phone);
+        if !self.client.is_connected() {
+            warn!(phone = %masked_phone, "WhatsApp video rejected because it is disconnected");
+            return Err(AppError::WhatsAppNotConnected);
+        }
+        let size = video.len();
+        let upload = self
+            .client
+            .upload(
+                video,
+                whatsapp_rust::wacore::download::MediaType::Video,
+                whatsapp_rust::upload::UploadOptions::default(),
+            )
+            .await
+            .map_err(|error| {
+                error!(phone = %masked_phone, size, error = %error, "WhatsApp video upload failed");
+                AppError::WhatsAppSendFailed
+            })?;
+        info!(phone = %masked_phone, size, "WhatsApp video uploaded");
+        let message = whatsapp_rust::media::video_message(
+            upload,
+            whatsapp_rust::media::VideoOptions {
+                caption,
+                ..Default::default()
+            },
+        );
+        self.send_message(phone, message).await
+    }
+
     async fn send_message(&self, phone: String, message: wa::Message) -> Result<String, AppError> {
         let masked_phone = mask_phone(&phone);
         self.cues.stop_typing(&self.client, &phone).await;

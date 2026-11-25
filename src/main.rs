@@ -23,7 +23,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::{
     assistant::{AssistantGate, AssistantStore, store_path},
-    config::{InboundWebhook, McpSettings, PersonalSettings},
+    config::{InboundWebhook, McpSettings, MediaSettings, PersonalSettings},
     observer::webhook_http_client,
     whatsapp::{personal::PersonalSession, service::WhatsAppService},
 };
@@ -37,6 +37,7 @@ pub struct AppState {
     assistant: Option<Arc<AssistantStore>>,
     personal_settings: Option<PersonalSettings>,
     inbound_webhook: Option<InboundWebhook>,
+    media: MediaSettings,
 }
 
 #[tokio::main]
@@ -134,6 +135,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         assistant,
         personal_settings: personal_settings.clone(),
         inbound_webhook: config.inbound_webhook.clone(),
+        media: config.media.clone(),
     };
     let protected = protected_router(personal_settings.is_some(), state.api_key.clone());
     let mut app = Router::new()
@@ -169,6 +171,7 @@ fn protected_router(personal_enabled: bool, api_key: Arc<str>) -> Router<AppStat
             post(api::messages::send_buttons_message),
         )
         .route("/message/code", post(api::messages::send_code_message))
+        .route("/message/video", post(api::messages::send_video_message))
         .route("/contacts", post(api::messages::save_contact))
         .route("/whatsapp/status", get(api::whatsapp::status))
         .route("/whatsapp/qr", get(api::whatsapp::qr_code))

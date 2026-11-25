@@ -30,6 +30,8 @@ pub enum AppError {
     InboundWebhookMissing,
     #[error("webhook was rejected")]
     WebhookRejected,
+    #[error("media download failed")]
+    MediaDownloadFailed,
 }
 
 #[derive(Serialize)]
@@ -71,6 +73,11 @@ impl IntoResponse for AppError {
                 None,
             ),
             Self::WebhookRejected => (StatusCode::BAD_GATEWAY, "WEBHOOK_REJECTED", None),
+            Self::MediaDownloadFailed => (
+                StatusCode::BAD_GATEWAY,
+                "MEDIA_DOWNLOAD_FAILED",
+                Some("Could not download the video"),
+            ),
         };
         (status, Json(ErrorBody { error, message })).into_response()
     }
