@@ -711,7 +711,19 @@ pub fn normalize_phone(value: &str) -> Result<String, AppError> {
     if !valid_length || !starts_with_non_zero {
         return Err(AppError::InvalidRequest("Invalid phone number"));
     }
-    Ok(normalized)
+    Ok(without_brazil_ninth_digit(normalized))
+}
+
+/// Celular brasileiro fica com um 9 a mais depois do DDD. O WhatsApp entrega na forma sem esse 9.
+fn without_brazil_ninth_digit(digits: String) -> String {
+    let bytes = digits.as_bytes();
+    if bytes.len() == 13 && digits.starts_with("55") && bytes[4] == b'9' {
+        let mut key = String::with_capacity(12);
+        key.push_str(&digits[..4]);
+        key.push_str(&digits[5..]);
+        return key;
+    }
+    digits
 }
 
 pub(crate) fn mask_phone(phone: &str) -> String {
@@ -797,7 +809,11 @@ mod tests {
     #[test]
     fn normalizes_international_phone_formatting() {
         let phone = normalize_phone("+55 (51) 99999-9999");
-        assert!(matches!(phone.as_deref(), Ok("5551999999999")));
+        assert!(matches!(phone.as_deref(), Ok("555199999999")));
+        assert!(matches!(
+            normalize_phone("555194645229").as_deref(),
+            Ok("555194645229")
+        ));
     }
 
     #[test]
