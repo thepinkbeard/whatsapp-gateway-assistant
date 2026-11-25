@@ -11,6 +11,14 @@ pub struct Config {
     pub inbound_webhook: Option<InboundWebhook>,
     pub personal: Option<PersonalSettings>,
     pub mcp: Option<McpSettings>,
+    pub media: MediaSettings,
+}
+
+/// Where `POST /message/video` may download from. Empty hosts disable the route.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MediaSettings {
+    pub allowed_hosts: Vec<String>,
+    pub max_bytes: usize,
 }
 
 /// Read-only personal WhatsApp session. Absent unless `PERSONAL_WHATSAPP_DATABASE_PATH` is set.
@@ -62,6 +70,8 @@ pub enum ConfigError {
     InvalidPersonalTtl,
     #[error("MCP_ALLOWED_HOSTS must list at least one host")]
     InvalidMcpHosts,
+    #[error("MEDIA_MAX_MB must be a positive integer up to 64")]
+    InvalidMediaMax,
 }
 
 impl Config {
@@ -84,6 +94,10 @@ impl Config {
         )?;
         let personal = personal_from_env()?;
         let mcp = mcp_from_env()?;
+        let media = media_from_parts(
+            env::var("MEDIA_ALLOWED_HOSTS").ok(),
+            env::var("MEDIA_MAX_MB").ok(),
+        )?;
 
         Ok(Self {
             host,
@@ -95,8 +109,34 @@ impl Config {
             inbound_webhook,
             personal,
             mcp,
+            media,
         })
     }
+}
+
+pub fn media_from_parts(
+    hosts: Option<String>,
+    max_mb: Option<String>,
+) -> Result<MediaSettings, ConfigError> {
+    let allowed_hosts = hosts
+        .unwrap_or_default()
+        .split(',')
+        .map(|host| host.trim().to_ascii_lowercase())
+        .filter(|host| !host.is_empty())
+        .collect();
+    let max_mb = match max_mb.map(|value| value.trim().to_owned()) {
+        None => 16,
+        Some(value) if value.is_empty() => 16,
+        Some(value) => value
+            .parse::<usize>()
+            .ok()
+            .filter(|value| (1..=64).contains(value))
+            .ok_or(ConfigError::InvalidMediaMax)?,
+    };
+    Ok(MediaSettings {
+        allowed_hosts,
+        max_bytes: max_mb * 1024 * 1024,
+    })
 }
 
 fn personal_from_env() -> Result<Option<PersonalSettings>, ConfigError> {
@@ -226,7 +266,26 @@ pub fn inbound_webhook_from_parts(
 
 #[cfg(test)]
 mod tests {
-    use super::inbound_webhook_from_parts;
+    use super::{inbound_webhook_from_parts, media_from_parts};
+
+    #[test]
+    fn media_hosts_are_optional_and_normalized() {
+        let media = media_from_parts(None, None).unwrap();
+        assert!(media.allowed_hosts.is_empty());
+        assert_eq!(media.max_bytes, 16 * 1024 * 1024);
+
+        let media = media_from_parts(
+            Some(" HA.example.com , ,cdn.example ".to_owned()),
+            Some("8".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(media.allowed_hosts, vec!["ha.example.com", "cdn.example"]);
+        assert_eq!(media.max_bytes, 8 * 1024 * 1024);
+
+        assert!(media_from_parts(None, Some("0".to_owned())).is_err());
+        assert!(media_from_parts(None, Some("65".to_owned())).is_err());
+        assert!(media_from_parts(None, Some("dez".to_owned())).is_err());
+    }
 
     #[test]
     fn inbound_webhook_is_optional() {

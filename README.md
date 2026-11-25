@@ -60,6 +60,23 @@ Na primeira inicialização, consulte `GET /whatsapp/qr` com `X-API-Key` para ob
   Web. Não é um template oficial `AUTHENTICATION` da Meta, portanto a
   renderização pode variar entre clientes do WhatsApp.
 
+  `POST /message/video` — protegido; baixa um MP4 por HTTPS, sobe para o
+  WhatsApp e envia como vídeo, com legenda opcional:
+
+  ```json
+  {
+    "to": "5551999999999",
+    "url": "https://ha.pretonobran.co/local/alarme/20261125-120000_garagem.mp4",
+    "caption": "Movimento na Garagem às 12:00"
+  }
+  ```
+
+  Só aceita hosts listados em `MEDIA_ALLOWED_HOSTS` (sem a variável, a rota
+  responde 400). Um redirecionamento para fora da lista é recusado antes de ler
+  o corpo. O arquivo precisa vir como `video/mp4` (ou `application/octet-stream`)
+  e ter no máximo `MEDIA_MAX_MB` (16 por padrão, até 64). Se o download falhar,
+  a resposta é `502 MEDIA_DOWNLOAD_FAILED`.
+
   `POST /contacts` — protegido; grava o nome na agenda da sessão e nos
   aparelhos ligados, para o chat deixar de aparecer como contato desconhecido:
 
