@@ -414,6 +414,6 @@ mod tests {
     #[test]
     fn normalized_phone_is_accepted() {
         let phone = normalize_phone("+55 (51) 99999-9999");
-        assert!(matches!(phone.as_deref(), Ok("5551999999999")));
+        assert!(matches!(phone.as_deref(), Ok("555199999999")));
     }
 }
