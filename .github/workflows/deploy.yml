@@ -5,10 +5,15 @@ on:
     branches:
       - main
 
+# Um push novo cancela o build anterior: um build antigo nunca sobrescreve o :latest
+concurrency:
+  group: production-deploy
+  cancel-in-progress: true
+
 jobs:
   docker-image-deploy:
     name: docker-image-deploy
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
