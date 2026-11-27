@@ -1,9 +1,9 @@
 use reqwest::Client;
 use serde::Serialize;
 use tracing::{info, warn};
-use whatsapp_rust::prelude::{Jid, MessageContext, MessageExt};
+use whatsapp_rust::prelude::{Jid, MessageContext};
 
-use super::{Observer, ObserverStore, inbound_text};
+use super::{Observer, ObserverStore};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct GroupMessagePayload {
@@ -18,6 +18,7 @@ pub struct GroupMessagePayload {
     pub from_me: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_payload(
     message_id: String,
     group_id: String,
@@ -76,7 +77,7 @@ pub async fn dispatch_if_watched(store: &ObserverStore, http: &Client, ctx: &Mes
     let Some(observer) = store.get(&group_id).await else {
         return;
     };
-    let Some(text) = inbound_text(ctx.message.text_content(), ctx.message.get_caption()) else {
+    let Some(text) = super::message_text(&ctx.message) else {
         return;
     };
 
@@ -86,7 +87,7 @@ pub async fn dispatch_if_watched(store: &ObserverStore, http: &Client, ctx: &Mes
         ctx.info.source.sender.to_string(),
         resolve_sender_phone(ctx).await,
         ctx.info.push_name.clone(),
-        text.to_owned(),
+        text,
         ctx.info.timestamp.to_rfc3339(),
         ctx.info.source.is_from_me,
     );
