@@ -2,6 +2,7 @@ use chrono::{DateTime, Utc};
 use reqwest::Client;
 use serde::Serialize;
 use tracing::{info, warn};
+use whatsapp_rust::prelude::wa::Message as WaMessage;
 use whatsapp_rust::prelude::{MessageContext, MessageExt};
 
 use super::{inbound_text, webhook::resolve_sender_phone};
@@ -47,12 +48,134 @@ pub fn build_inbound_payload(
     }
 }
 
-pub fn message_text(message: &whatsapp_rust::prelude::wa::Message) -> Option<String> {
-    let base = message.get_base_message();
+pub fn message_text(message: &WaMessage) -> Option<String> {
+    let base = unwrap_inbound_message(message);
     inbound_text(base.text_content(), base.get_caption())
         .map(ToOwned::to_owned)
         .or_else(|| button_reply_text(base))
         .filter(|text| !text.trim().is_empty())
+}
+
+/// Peel FutureProof / device-sent wrappers the same way Baileys
+/// `normalizeMessageContent` and wacore's send-path `unwrap_message` do.
+///
+/// `MessageExt::get_base_message` only peels a short fixed list once. Free text
+/// that arrives as `associatedChildMessage`, `botInvokeMessage`, `spoilerMessage`,
+/// nested ephemeral/view-once combinations, etc. otherwise looks empty and was
+/// dropped with no log.
+fn unwrap_inbound_message(message: &WaMessage) -> &WaMessage {
+    let mut current = message;
+    for _ in 0..40 {
+        let next = future_proof_inner(current).or_else(|| {
+            current
+                .device_sent_message
+                .as_option()
+                .and_then(|wrapper| wrapper.message.as_option())
+        });
+        let Some(next) = next else {
+            break;
+        };
+        current = next;
+    }
+    current
+}
+
+fn future_proof_inner(message: &WaMessage) -> Option<&WaMessage> {
+    // Order matches Baileys normalizeMessageContent + wacore send unwrap_message.
+    [
+        message.ephemeral_message.as_option(),
+        message.view_once_message.as_option(),
+        message.document_with_caption_message.as_option(),
+        message.view_once_message_v2.as_option(),
+        message.view_once_message_v2_extension.as_option(),
+        message.edited_message.as_option(),
+        message.associated_child_message.as_option(),
+        message.group_status_message.as_option(),
+        message.group_status_message_v2.as_option(),
+        message.group_status_mention_message.as_option(),
+        message.status_add_yours.as_option(),
+        message.status_mention_message.as_option(),
+        message.question_message.as_option(),
+        message.question_reply_message.as_option(),
+        message.spoiler_message.as_option(),
+        message.lottie_sticker_message.as_option(),
+        message.limit_sharing_message.as_option(),
+        message.newsletter_admin_profile_message.as_option(),
+        message.newsletter_admin_profile_message_v2.as_option(),
+        message.poll_creation_message_v4.as_option(),
+        message.poll_creation_option_image_message.as_option(),
+        message.event_cover_image.as_option(),
+        message.group_mentioned_message.as_option(),
+        message.bot_invoke_message.as_option(),
+    ]
+    .into_iter()
+    .find_map(|wrapper| wrapper.and_then(|w| w.message.as_option()))
+}
+
+/// Compact list of set protobuf fields (no bodies) for discard logs.
+pub fn message_shape(message: &WaMessage) -> String {
+    let flags: [(&str, bool); 19] = [
+        ("conversation", message.conversation.is_some()),
+        ("extended_text", message.extended_text_message.is_set()),
+        ("ephemeral", message.ephemeral_message.is_set()),
+        ("device_sent", message.device_sent_message.is_set()),
+        (
+            "associated_child",
+            message.associated_child_message.is_set(),
+        ),
+        ("bot_invoke", message.bot_invoke_message.is_set()),
+        ("spoiler", message.spoiler_message.is_set()),
+        ("view_once", message.view_once_message.is_set()),
+        ("view_once_v2", message.view_once_message_v2.is_set()),
+        (
+            "view_once_v2_ext",
+            message.view_once_message_v2_extension.is_set(),
+        ),
+        ("edited", message.edited_message.is_set()),
+        (
+            "buttons_response",
+            message.buttons_response_message.is_set(),
+        ),
+        (
+            "interactive_response",
+            message.interactive_response_message.is_set(),
+        ),
+        ("image", message.image_message.is_set()),
+        ("video", message.video_message.is_set()),
+        ("audio", message.audio_message.is_set()),
+        ("document", message.document_message.is_set()),
+        ("reaction", message.reaction_message.is_set()),
+        ("protocol", message.protocol_message.is_set()),
+    ];
+    let parts: Vec<&str> = flags
+        .into_iter()
+        .filter_map(|(name, set)| set.then_some(name))
+        .collect();
+    if parts.is_empty() {
+        "empty".to_owned()
+    } else {
+        parts.join(",")
+    }
+}
+
+fn log_inbound_discard(ctx: &MessageContext, reason: &'static str, shape: Option<&str>) {
+    match shape {
+        Some(shape) => info!(
+            message_id = %ctx.info.id,
+            chat_id = %ctx.info.source.chat,
+            sender_id = %ctx.info.source.sender,
+            reason,
+            message_shape = %shape,
+            "Inbound message discarded"
+        ),
+        None => info!(
+            message_id = %ctx.info.id,
+            chat_id = %ctx.info.source.chat,
+            sender_id = %ctx.info.source.sender,
+            reason,
+            "Inbound message discarded"
+        ),
+    }
 }
 
 /// A direct message is diverted only while the assistant is waiting on that phone.
@@ -97,12 +220,16 @@ pub async fn dispatch_inbound(
     assistant: Option<&AssistantGate>,
 ) {
     if webhook.is_none() && assistant.is_none() {
+        log_inbound_discard(ctx, "unconfigured", None);
         return;
     }
     if ctx.info.source.is_from_me {
+        log_inbound_discard(ctx, "from_me", None);
         return;
     }
     let Some(text) = message_text(&ctx.message) else {
+        let shape = message_shape(&ctx.message);
+        log_inbound_discard(ctx, "no_extractable_text", Some(&shape));
         return;
     };
 
@@ -166,6 +293,7 @@ pub async fn dispatch_inbound(
     }
 
     let Some(webhook) = webhook else {
+        log_inbound_discard(ctx, "missing_inbound_webhook", None);
         return;
     };
     dispatch_inbound_webhook(http.clone(), webhook.clone(), payload);
@@ -280,16 +408,194 @@ pub fn dispatch_inbound_webhook(
 #[cfg(test)]
 mod tests {
     use chrono::DateTime;
+    use tracing::info;
+    use whatsapp_rust::prelude::wa::message::ExtendedTextMessage;
+    use whatsapp_rust::prelude::{MessageExt, MessageField};
 
     use super::{
-        build_inbound_payload, button_reply_text, should_divert, synthetic_oncall_message,
+        build_inbound_payload, button_reply_text, message_shape, message_text, should_divert,
+        synthetic_oncall_message, unwrap_inbound_message,
     };
+
+    fn conversation(text: &str) -> whatsapp_rust::prelude::wa::Message {
+        whatsapp_rust::prelude::wa::Message {
+            conversation: Some(text.to_owned()),
+            ..Default::default()
+        }
+    }
+
+    fn wrap_future_proof(
+        field: impl FnOnce(
+            whatsapp_rust::prelude::wa::message::FutureProofMessage,
+        ) -> whatsapp_rust::prelude::wa::Message,
+        inner: whatsapp_rust::prelude::wa::Message,
+    ) -> whatsapp_rust::prelude::wa::Message {
+        field(whatsapp_rust::prelude::wa::message::FutureProofMessage {
+            message: MessageField::some(inner),
+        })
+    }
 
     #[test]
     fn only_a_pending_direct_message_leaves_the_on_call_path() {
         assert!(should_divert(false, true));
         assert!(!should_divert(false, false));
         assert!(!should_divert(true, true));
+    }
+
+    #[test]
+    fn extracts_plain_conversation_text() {
+        assert_eq!(
+            message_text(&conversation("todos os chamados já foram sanados")).as_deref(),
+            Some("todos os chamados já foram sanados")
+        );
+    }
+
+    #[test]
+    fn extracts_extended_text_with_context_info() {
+        let message = whatsapp_rust::prelude::wa::Message {
+            extended_text_message: MessageField::some(ExtendedTextMessage {
+                text: Some("?".to_owned()),
+                context_info: MessageField::some(whatsapp_rust::prelude::wa::ContextInfo {
+                    stanza_id: Some("3EB0BUTTON".to_owned()),
+                    quoted_message: MessageField::some(conversation("Vou atender")),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(message_text(&message).as_deref(), Some("?"));
+    }
+
+    #[test]
+    fn extracts_free_text_inside_ephemeral_and_associated_child() {
+        let inner = conversation("todos os chamados já foram sanados");
+        let associated = wrap_future_proof(
+            |message| whatsapp_rust::prelude::wa::Message {
+                associated_child_message: MessageField::some(message),
+                ..Default::default()
+            },
+            inner,
+        );
+        let ephemeral = wrap_future_proof(
+            |message| whatsapp_rust::prelude::wa::Message {
+                ephemeral_message: MessageField::some(message),
+                ..Default::default()
+            },
+            associated,
+        );
+
+        // get_base_message peels ephemeral once and stops on associated_child;
+        // unwrap_inbound_message keeps going so free text still reaches plantão.
+        assert!(
+            ephemeral
+                .get_base_message()
+                .associated_child_message
+                .is_set()
+        );
+        assert_eq!(
+            unwrap_inbound_message(&ephemeral).conversation.as_deref(),
+            Some("todos os chamados já foram sanados")
+        );
+        assert_eq!(
+            message_text(&ephemeral).as_deref(),
+            Some("todos os chamados já foram sanados")
+        );
+    }
+
+    #[test]
+    fn extracts_extended_text_inside_spoiler_wrapper() {
+        let inner = whatsapp_rust::prelude::wa::Message {
+            extended_text_message: MessageField::some(ExtendedTextMessage {
+                text: Some("preciso de ajuda".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let spoiler = wrap_future_proof(
+            |message| whatsapp_rust::prelude::wa::Message {
+                spoiler_message: MessageField::some(message),
+                ..Default::default()
+            },
+            inner,
+        );
+        assert_eq!(message_text(&spoiler).as_deref(), Some("preciso de ajuda"));
+    }
+
+    #[test]
+    fn message_shape_lists_wrapper_fields_without_bodies() {
+        let message = wrap_future_proof(
+            |inner| whatsapp_rust::prelude::wa::Message {
+                associated_child_message: MessageField::some(inner),
+                ..Default::default()
+            },
+            conversation("segredo"),
+        );
+        assert_eq!(message_shape(&message), "associated_child");
+    }
+
+    #[test]
+    fn discard_log_records_reason_ids_and_shape() {
+        use std::io::{self, Write};
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::fmt::MakeWriter;
+
+        #[derive(Clone, Default)]
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+        impl<'a> MakeWriter<'a> for Buffer {
+            type Writer = Writer;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                Writer(Arc::clone(&self.0))
+            }
+        }
+
+        struct Writer(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Writer {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().expect("log buffer").write(buf)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buffer = Buffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buffer.clone())
+            .with_level(true)
+            .with_target(false)
+            .without_time()
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            info!(
+                message_id = "3EB0DROP",
+                chat_id = "555194645229@s.whatsapp.net",
+                sender_id = "555194645229@s.whatsapp.net",
+                reason = "no_extractable_text",
+                message_shape = %message_shape(&whatsapp_rust::prelude::wa::Message {
+                    associated_child_message: MessageField::some(
+                        whatsapp_rust::prelude::wa::message::FutureProofMessage {
+                            message: MessageField::none(),
+                        },
+                    ),
+                    ..Default::default()
+                }),
+                "Inbound message discarded"
+            );
+        });
+
+        let logged =
+            String::from_utf8(buffer.0.lock().expect("log buffer").clone()).expect("utf8 log");
+        assert!(logged.contains("Inbound message discarded"), "{logged}");
+        assert!(logged.contains("no_extractable_text"), "{logged}");
+        assert!(logged.contains("3EB0DROP"), "{logged}");
+        assert!(logged.contains("555194645229@s.whatsapp.net"), "{logged}");
+        assert!(logged.contains("associated_child"), "{logged}");
     }
 
     #[test]
