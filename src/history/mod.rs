@@ -241,6 +241,33 @@ impl MessageHistory {
         .await
     }
 
+    /// Test helper: writes the message row without touching `chats`, as in a
+    /// database that already had traffic before that table existed.
+    #[cfg(test)]
+    async fn record_message_only(&self, message: NewMessage) -> Result<(), AppError> {
+        self.blocking(move |connection| {
+            connection.execute(
+                "INSERT OR IGNORE INTO messages
+                     (account, message_id, chat_id, phone, is_group, from_me, sender_name, kind, text, at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    message.account.as_str(),
+                    message.message_id,
+                    message.chat_id,
+                    message.phone,
+                    message.is_group,
+                    message.from_me,
+                    message.sender_name,
+                    message.kind,
+                    message.text,
+                    message.at.timestamp_millis(),
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Title already stored for this conversation, if any. Used to skip a
     /// WhatsApp group-metadata round trip when the subject is known.
     pub async fn known_chat_name(
@@ -262,9 +289,11 @@ impl MessageHistory {
         .await
     }
 
-    /// Conversations with traffic inside the retention window, most recent
-    /// last-message first. `query` is a case- and accent-insensitive substring
-    /// on the stored name; chats with no name only match an empty query.
+    /// Conversations that have at least one message inside the retention
+    /// window, most recent last-message first. Titles come from the `chats`
+    /// table when one was stored, otherwise from the latest non-empty sender
+    /// name on a direct chat. `query` is a case- and accent-insensitive substring
+    /// on that name; chats with no name only match an empty query.
     pub async fn recent_chats(
         &self,
         account: Option<Account>,
@@ -278,11 +307,52 @@ impl MessageHistory {
         let query = query.map(str::trim).filter(|value| !value.is_empty());
         let folded_query = query.map(fold_key);
         self.blocking(move |connection| {
+            // `chats` can lag behind `messages` (the table was added later, and
+            // a row is only upserted when a new message is stored). The source
+            // of truth for "had traffic in the window" is therefore `messages`.
             let mut statement = connection.prepare_cached(
-                "SELECT account, chat_id, phone, is_group, name, last_at_ms
-                 FROM chats
-                 WHERE last_at_ms >= ?1 AND (?2 IS NULL OR account = ?2)
-                 ORDER BY last_at_ms DESC, chat_id ASC",
+                "SELECT m.account,
+                        m.chat_id,
+                        COALESCE(
+                            m.phone,
+                            (SELECT m2.phone
+                             FROM messages m2
+                             WHERE m2.account = m.account
+                               AND m2.chat_id = m.chat_id
+                               AND m2.phone IS NOT NULL
+                               AND m2.phone != ''
+                             ORDER BY m2.at_ms DESC, m2.rowid DESC
+                             LIMIT 1)
+                        ) AS phone,
+                        m.is_group,
+                        COALESCE(
+                            c.name,
+                            CASE WHEN m.is_group = 0 THEN
+                                (SELECT m3.sender_name
+                                 FROM messages m3
+                                 WHERE m3.account = m.account
+                                   AND m3.chat_id = m.chat_id
+                                   AND m3.sender_name IS NOT NULL
+                                   AND trim(m3.sender_name) != ''
+                                 ORDER BY m3.at_ms DESC, m3.rowid DESC
+                                 LIMIT 1)
+                            END
+                        ) AS name,
+                        m.at_ms AS last_at_ms
+                 FROM messages m
+                 LEFT JOIN chats c
+                   ON c.account = m.account AND c.chat_id = m.chat_id
+                 WHERE m.at_ms >= ?1 AND (?2 IS NULL OR m.account = ?2)
+                   AND m.rowid = (
+                       SELECT m4.rowid
+                       FROM messages m4
+                       WHERE m4.account = m.account
+                         AND m4.chat_id = m.chat_id
+                         AND m4.at_ms >= ?1
+                       ORDER BY m4.at_ms DESC, m4.rowid DESC
+                       LIMIT 1
+                   )
+                 ORDER BY last_at_ms DESC, m.chat_id ASC",
             )?;
             let rows = statement.query_map(params![cutoff, account], |row| {
                 let account: String = row.get(0)?;
@@ -1014,6 +1084,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(chats.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn recent_chats_lists_primary_lid_dm_even_without_a_chats_row() {
+        let history = MessageHistory::in_memory();
+        let mut lid = message(
+            "3A4E71953912D8786DE5",
+            "555194645229",
+            now() - Duration::minutes(30),
+        );
+        lid.chat_id = "140535792717872@lid".into();
+        lid.sender_name = Some("Leonardo".to_owned());
+        lid.chat_name = Some("Leonardo".to_owned());
+        history.record_message_only(lid).await.unwrap();
+
+        let chats = history.recent_chats(None, None, 50, now()).await.unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].account, Account::Primary);
+        assert!(!chats[0].is_group);
+        assert_eq!(chats[0].id, "555194645229");
+        assert_eq!(chats[0].name.as_deref(), Some("Leonardo"));
+
+        let by_listed_id = ChatFilter::parse(&chats[0].id).unwrap();
+        let messages = history
+            .recent(by_listed_id, Some(Account::Primary), 50, now())
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].message_id, "3A4E71953912D8786DE5");
+        assert_eq!(messages[0].chat_id, "140535792717872@lid");
+        assert_eq!(messages[0].phone.as_deref(), Some("555194645229"));
+
+        // get_recent_messages also accepts the form with the Brazil ninth digit.
+        let by_ninth = ChatFilter::parse("5551994645229").unwrap();
+        let messages = history
+            .recent(by_ninth, Some(Account::Primary), 50, now())
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].message_id, "3A4E71953912D8786DE5");
     }
 
     #[test]
