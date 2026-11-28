@@ -27,6 +27,7 @@ Na raiz do repo:
 ./httpie/delete-group-observers.sh
 ./httpie/post-message.sh
 ./httpie/post-message-code.sh
+./httpie/post-message-image.sh          # usa PHONE, IMAGE_URL, CAPTION opcional
 ./httpie/get-whatsapp-personal-status.sh
 ./httpie/get-whatsapp-personal-qr.sh
 ./httpie/post-assistant-message.sh      # usa PHONE e MESSAGE

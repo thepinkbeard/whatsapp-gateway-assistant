@@ -14,7 +14,8 @@ pub struct Config {
     pub media: MediaSettings,
 }
 
-/// Where `POST /message/video` may download from. Empty hosts disable the route.
+/// Where `POST /message/video` and `POST /message/image` may download from.
+/// Empty hosts disable those routes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MediaSettings {
     pub allowed_hosts: Vec<String>,

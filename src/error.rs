@@ -76,7 +76,7 @@ impl IntoResponse for AppError {
             Self::MediaDownloadFailed => (
                 StatusCode::BAD_GATEWAY,
                 "MEDIA_DOWNLOAD_FAILED",
-                Some("Could not download the video"),
+                Some("Could not download the media"),
             ),
         };
         (status, Json(ErrorBody { error, message })).into_response()

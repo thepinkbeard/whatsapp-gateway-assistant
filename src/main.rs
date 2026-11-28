@@ -3,6 +3,7 @@ mod assistant;
 mod config;
 mod error;
 mod mcp;
+mod media;
 mod observer;
 mod whatsapp;
 
@@ -172,6 +173,7 @@ fn protected_router(personal_enabled: bool, api_key: Arc<str>) -> Router<AppStat
         )
         .route("/message/code", post(api::messages::send_code_message))
         .route("/message/video", post(api::messages::send_video_message))
+        .route("/message/image", post(api::messages::send_image_message))
         .route("/contacts", post(api::messages::save_contact))
         .route("/whatsapp/status", get(api::whatsapp::status))
         .route("/whatsapp/qr", get(api::whatsapp::qr_code))
