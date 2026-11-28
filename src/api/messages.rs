@@ -1,10 +1,12 @@
-use std::time::Duration;
-
 use axum::{Json, extract::State, extract::rejection::JsonRejection};
 use serde::{Deserialize, Serialize};
-use tracing::warn;
 
-use crate::{AppState, config::MediaSettings, error::AppError, whatsapp::service::normalize_phone};
+use crate::{
+    AppState,
+    error::AppError,
+    media::{self, MediaKind},
+    whatsapp::service::normalize_phone,
+};
 
 #[derive(Debug, Deserialize)]
 pub struct MessageRequest {
@@ -50,8 +52,16 @@ pub struct VideoMessageRequest {
     pub caption: Option<String>,
 }
 
-const VIDEO_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_CAPTION_CHARS: usize = 1024;
+#[derive(Debug, Deserialize)]
+pub struct ImageMessageRequest {
+    pub to: String,
+    /// HTTPS URL of an image on a host listed in `MEDIA_ALLOWED_HOSTS`.
+    pub url: String,
+    #[serde(default)]
+    pub caption: Option<String>,
+    #[serde(default)]
+    pub reply_to: Option<String>,
+}
 
 #[derive(Serialize)]
 pub struct MessageResponse {
@@ -163,106 +173,63 @@ pub async fn send_video_message(
         .map_err(|_| AppError::InvalidRequest("Invalid JSON body"))?
         .0;
     let phone = normalize_phone(&request.to)?;
-    let caption = validate_caption(request.caption)?;
-    let url = validate_media_url(&request.url, &state.media)?;
-    let video = download_video(&state.http, url, &state.media).await?;
+    let caption = media::validate_caption(request.caption)?;
+    let url = media::validate_media_url(&request.url, &state.media)?;
+    let video = media::download_media(&state.http, url, &state.media, MediaKind::Video).await?;
 
-    let message_id = state.whatsapp.send_video(phone, video, caption).await?;
+    let message_id = state
+        .whatsapp
+        .send_video(phone, video.bytes, caption)
+        .await?;
     Ok(Json(MessageResponse {
         success: true,
         message_id,
     }))
 }
 
-fn validate_caption(caption: Option<String>) -> Result<Option<String>, AppError> {
-    let Some(caption) = caption.map(|value| value.trim().to_owned()) else {
-        return Ok(None);
-    };
-    if caption.is_empty() {
-        return Ok(None);
-    }
-    if caption.chars().count() > MAX_CAPTION_CHARS {
-        return Err(AppError::InvalidRequest("Caption is too long"));
-    }
-    Ok(Some(caption))
+pub async fn send_image_message(
+    State(state): State<AppState>,
+    request: Result<Json<ImageMessageRequest>, JsonRejection>,
+) -> Result<Json<MessageResponse>, AppError> {
+    let request = request
+        .map_err(|_| AppError::InvalidRequest("Invalid JSON body"))?
+        .0;
+    let message_id = perform_send_image(
+        &state,
+        &request.to,
+        &request.url,
+        request.caption,
+        request.reply_to.as_deref(),
+    )
+    .await?;
+    Ok(Json(MessageResponse {
+        success: true,
+        message_id,
+    }))
 }
 
-fn host_allowed(url: &reqwest::Url, media: &MediaSettings) -> bool {
-    url.scheme() == "https"
-        && url.host_str().is_some_and(|host| {
-            media
-                .allowed_hosts
-                .iter()
-                .any(|allowed| allowed.eq_ignore_ascii_case(host))
-        })
-}
-
-fn validate_media_url(value: &str, media: &MediaSettings) -> Result<reqwest::Url, AppError> {
-    if media.allowed_hosts.is_empty() {
-        return Err(AppError::InvalidRequest("Video sending is not configured"));
-    }
-    let url = reqwest::Url::parse(value.trim())
-        .map_err(|_| AppError::InvalidRequest("Invalid video URL"))?;
-    if !host_allowed(&url, media) {
-        return Err(AppError::InvalidRequest("Video URL host is not allowed"));
-    }
-    Ok(url)
-}
-
-async fn download_video(
-    http: &reqwest::Client,
-    url: reqwest::Url,
-    media: &MediaSettings,
-) -> Result<Vec<u8>, AppError> {
-    let mut response = http
-        .get(url)
-        .timeout(VIDEO_DOWNLOAD_TIMEOUT)
-        .send()
+/// Shared by HTTP `POST /message/image` and the MCP `send_image` tool.
+pub async fn perform_send_image(
+    state: &AppState,
+    to: &str,
+    url: &str,
+    caption: Option<String>,
+    reply_to: Option<&str>,
+) -> Result<String, AppError> {
+    let phone = normalize_phone(to)?;
+    let caption = media::validate_caption(caption)?;
+    let url = media::validate_media_url(url, &state.media)?;
+    let image = media::download_media(&state.http, url, &state.media, MediaKind::Image).await?;
+    state
+        .whatsapp
+        .send_image(
+            phone,
+            image.bytes,
+            caption,
+            Some(image.content_type),
+            reply_to.map(str::to_owned),
+        )
         .await
-        .map_err(|error| {
-            warn!(error = %error, "video download failed");
-            AppError::MediaDownloadFailed
-        })?;
-    // A redirect may leave the allowed hosts: check where we ended up before
-    // reading anything.
-    if !host_allowed(response.url(), media) {
-        return Err(AppError::InvalidRequest("Video URL host is not allowed"));
-    }
-    if !response.status().is_success() {
-        warn!(status = %response.status(), "video download returned an error");
-        return Err(AppError::MediaDownloadFailed);
-    }
-    let content_type = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if !content_type.starts_with("video/mp4")
-        && !content_type.starts_with("application/octet-stream")
-    {
-        return Err(AppError::InvalidRequest("URL is not an MP4 video"));
-    }
-    if response
-        .content_length()
-        .is_some_and(|length| length as usize > media.max_bytes)
-    {
-        return Err(AppError::InvalidRequest("Video is too large"));
-    }
-    let mut video = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|error| {
-        warn!(error = %error, "video download interrupted");
-        AppError::MediaDownloadFailed
-    })? {
-        if video.len() + chunk.len() > media.max_bytes {
-            return Err(AppError::InvalidRequest("Video is too large"));
-        }
-        video.extend_from_slice(&chunk);
-    }
-    if video.is_empty() {
-        return Err(AppError::MediaDownloadFailed);
-    }
-    Ok(video)
 }
 
 fn validate_buttons(buttons: &[ButtonRequest]) -> Result<(), AppError> {
@@ -314,42 +281,34 @@ fn validate_copy_code(value: &str) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ButtonRequest, MessageRequest, validate_buttons, validate_caption, validate_contact_name,
-        validate_copy_code, validate_media_url,
+        ButtonRequest, ImageMessageRequest, MessageRequest, validate_buttons,
+        validate_contact_name, validate_copy_code,
     };
-    use crate::{config::MediaSettings, whatsapp::service::normalize_phone};
+    use crate::{media, whatsapp::service::normalize_phone};
 
-    fn media() -> MediaSettings {
-        MediaSettings {
-            allowed_hosts: vec!["ha.example.com".to_owned()],
-            max_bytes: 1024,
-        }
+    #[test]
+    fn image_request_carries_url_caption_and_optional_reply() {
+        let json = r#"{
+            "to": "5551999999999",
+            "url": "https://ha.example.com/api/image_proxy/cam?token=secret",
+            "caption": "Pessoa na garagem",
+            "reply_to": "3EB0ABC"
+        }"#;
+        let request: ImageMessageRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(request.to, "5551999999999");
+        assert!(request.url.contains("token=secret"));
+        assert_eq!(request.caption.as_deref(), Some("Pessoa na garagem"));
+        assert_eq!(request.reply_to.as_deref(), Some("3EB0ABC"));
     }
 
     #[test]
-    fn video_url_must_be_https_on_an_allowed_host() {
-        assert!(validate_media_url("https://ha.example.com/local/alarme/a.mp4", &media()).is_ok());
-        assert!(validate_media_url("https://HA.example.com/a.mp4", &media()).is_ok());
-        assert!(validate_media_url("http://ha.example.com/a.mp4", &media()).is_err());
-        assert!(validate_media_url("https://evil.example/a.mp4", &media()).is_err());
-        assert!(validate_media_url("https://ha.example.com.evil.io/a.mp4", &media()).is_err());
-        assert!(validate_media_url("not a url", &media()).is_err());
-        assert!(
-            validate_media_url("https://ha.example.com/a.mp4", &MediaSettings::default()).is_err()
-        );
-    }
-
-    #[test]
-    fn caption_is_optional_and_bounded() {
-        assert_eq!(validate_caption(None).unwrap(), None);
-        assert_eq!(validate_caption(Some("  ".to_owned())).unwrap(), None);
-        assert_eq!(
-            validate_caption(Some(" Garagem ".to_owned()))
-                .unwrap()
-                .as_deref(),
-            Some("Garagem")
-        );
-        assert!(validate_caption(Some("a".repeat(1025))).is_err());
+    fn image_request_caption_and_reply_are_optional() {
+        let request: ImageMessageRequest = serde_json::from_str(
+            r#"{ "to": "5551999999999", "url": "https://ha.example.com/snap.jpg" }"#,
+        )
+        .unwrap();
+        assert!(request.caption.is_none());
+        assert!(request.reply_to.is_none());
     }
 
     #[test]
@@ -415,5 +374,15 @@ mod tests {
     fn normalized_phone_is_accepted() {
         let phone = normalize_phone("+55 (51) 99999-9999");
         assert!(matches!(phone.as_deref(), Ok("555199999999")));
+    }
+
+    #[test]
+    fn media_url_validation_is_shared_with_video() {
+        let settings = crate::config::MediaSettings {
+            allowed_hosts: vec!["ha.example.com".to_owned()],
+            max_bytes: 1024,
+        };
+        assert!(media::validate_media_url("https://ha.example.com/a.jpg", &settings).is_ok());
+        assert!(media::validate_media_url("http://ha.example.com/a.jpg", &settings).is_err());
     }
 }

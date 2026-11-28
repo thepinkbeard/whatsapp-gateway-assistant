@@ -77,6 +77,23 @@ Na primeira inicialização, consulte `GET /whatsapp/qr` com `X-API-Key` para ob
   e ter no máximo `MEDIA_MAX_MB` (16 por padrão, até 64). Se o download falhar,
   a resposta é `502 MEDIA_DOWNLOAD_FAILED`.
 
+  `POST /message/image` — protegido; mesma allowlist e limite de tamanho do
+  vídeo. Baixa uma imagem JPEG/PNG/WebP por HTTPS e envia com legenda e
+  `reply_to` opcionais (cita uma DM recebida quando o id ainda está em memória):
+
+  ```json
+  {
+    "to": "5551999999999",
+    "url": "https://ha.pretonobran.co/api/image_proxy/cam?token=…",
+    "caption": "Pessoa na garagem",
+    "reply_to": "3EB0ABC"
+  }
+  ```
+
+  Content-Types aceitos: `image/jpeg`, `image/png`, `image/webp`, ou
+  `application/octet-stream` (tratado como JPEG). URLs com token na query são
+  baixadas na hora; logs nunca gravam a query string.
+
   `POST /contacts` — protegido; grava o nome na agenda da sessão e nos
   aparelhos ligados, para o chat deixar de aparecer como contato desconhecido:
 
@@ -220,7 +237,7 @@ Isso envia pela sessão principal e segura o telefone por `PERSONAL_ASSISTANT_TT
 
 A resposta é `{ "closed": true }` quando havia espera.
 
-Com `MCP_TOKEN`, as mesmas três ações existem em `POST /mcp` (`Authorization: Bearer <MCP_TOKEN>`), com os nomes `send_assistant_message`, `escalate_to_oncall` e `close_assistant_chat`. O host precisa estar em `MCP_ALLOWED_HOSTS`. Sem a sessão pessoal, o MCP não sobe. O prompt para o Grok está em [`docs/assistente-pessoal.md`](docs/assistente-pessoal.md).
+Com `MCP_TOKEN`, as ações do assistente existem em `POST /mcp` (`Authorization: Bearer <MCP_TOKEN>`), com os nomes `send_assistant_message`, `send_image`, `escalate_to_oncall` e `close_assistant_chat`. `send_image` usa a mesma allowlist `MEDIA_ALLOWED_HOSTS` que `POST /message/image`. O host precisa estar em `MCP_ALLOWED_HOSTS`. Sem a sessão pessoal, o MCP não sobe. O prompt para o Grok está em [`docs/assistente-pessoal.md`](docs/assistente-pessoal.md).
 
 Exemplos prontos para a CLI do HTTPie estão em [`httpie/`](httpie/README.md).
 
