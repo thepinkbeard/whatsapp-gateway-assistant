@@ -11,12 +11,12 @@ use chrono::{DateTime, Duration, TimeZone, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
-use whatsapp_rust::prelude::{Jid, MessageContext, MessageExt, wa};
+use whatsapp_rust::prelude::{Jid, MessageContext, wa};
 use whatsapp_rust::wacore_binary::JidExt;
 
 use crate::{
     error::AppError,
-    observer::{message_text, phone_from_jids, resolve_sender_phone},
+    observer::{message_text, phone_from_jids, resolve_sender_phone, unwrap_inbound_message},
     whatsapp::service::normalize_phone,
 };
 
@@ -478,8 +478,11 @@ pub async fn run_prune_loop(history: Arc<MessageHistory>) {
 /// Text kept for a message, with its kind. Media without caption becomes a
 /// short placeholder so the bot knows something was sent. Reactions, edits
 /// and other protocol messages return `None`.
+///
+/// Kind detection peels the same FutureProof envelopes as inbound dispatch,
+/// so audio wrapped in `associatedChildMessage` (etc.) is not missed.
 pub fn describe(message: &wa::Message) -> Option<(&'static str, String)> {
-    let base = message.get_base_message();
+    let base = unwrap_inbound_message(message);
     let kind = if base.image_message.is_set() {
         "image"
     } else if base.video_message.is_set() || base.ptv_message.is_set() {
@@ -558,14 +561,28 @@ pub async fn counterpart_phone(ctx: &MessageContext) -> Option<String> {
 
 /// Stores a message seen by a session. Failures are logged, never raised:
 /// history is context, not delivery.
-pub async fn record_seen(history: &MessageHistory, account: Account, ctx: &MessageContext) {
+///
+/// `body` overrides the text from [`describe`] when the caller already resolved
+/// a display string (for example a transcribed voice note). Kind still comes
+/// from the message shape.
+pub async fn record_seen(
+    history: &MessageHistory,
+    account: Account,
+    ctx: &MessageContext,
+    body: Option<&str>,
+) {
     let source = &ctx.info.source;
     if !is_conversation(&source.chat) {
         return;
     }
-    let Some((kind, text)) = describe(&ctx.message) else {
+    let Some((kind, described)) = describe(&ctx.message) else {
         return;
     };
+    let text = body
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or(described);
     let phone = counterpart_phone(ctx)
         .await
         .and_then(|phone| normalize_phone(&phone).ok());
@@ -820,6 +837,45 @@ mod tests {
             Some(("text", "oi".to_owned()))
         );
         assert_eq!(describe(&wa::Message::default()), None);
+    }
+
+    #[test]
+    fn describe_finds_audio_inside_future_proof_envelope() {
+        let audio = wa::Message {
+            audio_message: whatsapp_rust::prelude::MessageField::some(wa::message::AudioMessage {
+                seconds: Some(4),
+                ptt: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let enveloped = wa::Message {
+            associated_child_message: whatsapp_rust::prelude::MessageField::some(
+                wa::message::FutureProofMessage {
+                    message: whatsapp_rust::prelude::MessageField::some(audio),
+                },
+            ),
+            ..Default::default()
+        };
+        assert_eq!(describe(&enveloped), Some(("audio", "[áudio]".to_owned())));
+    }
+
+    #[test]
+    fn transcribed_audio_overrides_history_placeholder() {
+        let audio = wa::Message {
+            audio_message: whatsapp_rust::prelude::MessageField::some(
+                wa::message::AudioMessage::default(),
+            ),
+            ..Default::default()
+        };
+        let (kind, described) = describe(&audio).expect("audio");
+        let body = "[áudio] preciso de ajuda";
+        let text = Some(str::trim(body))
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .unwrap_or(described);
+        assert_eq!(kind, "audio");
+        assert_eq!(text, "[áudio] preciso de ajuda");
     }
 
     #[tokio::test]

@@ -6,6 +6,7 @@ mod history;
 mod mcp;
 mod media;
 mod observer;
+mod transcribe;
 mod whatsapp;
 
 use std::sync::Arc;
@@ -28,6 +29,7 @@ use crate::{
     config::{InboundWebhook, McpSettings, MediaSettings, PersonalSettings},
     history::{MessageHistory, history_path},
     observer::webhook_http_client,
+    transcribe::Transcriber,
     whatsapp::{personal::PersonalSession, service::WhatsAppService},
 };
 
@@ -78,11 +80,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|settings| settings.history)
             .unwrap_or_default(),
     });
+    let transcriber = Arc::new(Transcriber::new(config.transcribe.clone()));
+    if !transcriber.settings().enabled {
+        info!("Inbound audio transcription is disabled");
+    } else if !transcriber.settings().model_path.is_file() {
+        warn!(
+            model = %transcriber.settings().model_path.display(),
+            "Whisper model not found; inbound audio will stay as [áudio]"
+        );
+    }
     let (whatsapp, whatsapp_handle) = WhatsAppService::start(
         &config.whatsapp_database_path,
         config.inbound_webhook.clone(),
         assistant_gate,
         Arc::clone(&history),
+        Arc::clone(&transcriber),
     )
     .await?;
     let personal = match personal_settings.clone() {
@@ -98,6 +110,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 settings.history,
                 settings.silence,
                 Arc::clone(&history),
+                Arc::clone(&transcriber),
             )
             .await
             {

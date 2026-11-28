@@ -16,7 +16,7 @@ use whatsapp_rust::waproto::whatsapp::device_props::PlatformType;
 use crate::{
     assistant::{AssistantStore, PersonalMessage, is_personal_dm, to_chrono},
     history::{Account, MessageHistory, counterpart_phone, record_seen},
-    observer::message_text,
+    transcribe::Transcriber,
 };
 
 /// Read-only personal WhatsApp session. It has no send method.
@@ -32,6 +32,7 @@ impl PersonalSession {
         history: Duration,
         silence: Duration,
         messages: Arc<MessageHistory>,
+        transcriber: Arc<Transcriber>,
     ) -> whatsapp_rust::anyhow::Result<(Self, BotHandle)> {
         if let Some(parent) = database_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -84,11 +85,13 @@ impl PersonalSession {
             .on_message(move |ctx| {
                 let store = Arc::clone(&store);
                 let messages = Arc::clone(&messages);
+                let transcriber = Arc::clone(&transcriber);
                 async move {
+                    let body = transcriber.display_text_for(&ctx).await;
                     if is_personal_dm(ctx.info.source.is_group, &ctx.info.source.chat) {
-                        record_seen(&messages, Account::Personal, &ctx).await;
+                        record_seen(&messages, Account::Personal, &ctx, body.as_deref()).await;
                     }
-                    record_personal_message(&store, &ctx, history, silence).await;
+                    record_personal_message(&store, &ctx, history, silence, body).await;
                 }
             })
             .build()
@@ -116,11 +119,12 @@ async fn record_personal_message(
     ctx: &MessageContext,
     history: Duration,
     silence: Duration,
+    text: Option<String>,
 ) {
     if !is_personal_dm(ctx.info.source.is_group, &ctx.info.source.chat) {
         return;
     }
-    let Some(text) = message_text(&ctx.message) else {
+    let Some(text) = text.filter(|value| !value.trim().is_empty()) else {
         return;
     };
     let phone = counterpart_phone(ctx).await;

@@ -63,7 +63,7 @@ pub fn message_text(message: &WaMessage) -> Option<String> {
 /// that arrives as `associatedChildMessage`, `botInvokeMessage`, `spoilerMessage`,
 /// nested ephemeral/view-once combinations, etc. otherwise looks empty and was
 /// dropped with no log.
-fn unwrap_inbound_message(message: &WaMessage) -> &WaMessage {
+pub fn unwrap_inbound_message(message: &WaMessage) -> &WaMessage {
     let mut current = message;
     for _ in 0..40 {
         let next = future_proof_inner(current).or_else(|| {
@@ -218,6 +218,7 @@ pub async fn dispatch_inbound(
     webhook: Option<&InboundWebhook>,
     ctx: &MessageContext,
     assistant: Option<&AssistantGate>,
+    text: Option<String>,
 ) {
     if webhook.is_none() && assistant.is_none() {
         log_inbound_discard(ctx, "unconfigured", None);
@@ -227,7 +228,7 @@ pub async fn dispatch_inbound(
         log_inbound_discard(ctx, "from_me", None);
         return;
     }
-    let Some(text) = message_text(&ctx.message) else {
+    let Some(text) = text.filter(|value| !value.trim().is_empty()) else {
         let shape = message_shape(&ctx.message);
         log_inbound_discard(ctx, "no_extractable_text", Some(&shape));
         return;
@@ -440,6 +441,46 @@ mod tests {
         assert!(should_divert(false, true));
         assert!(!should_divert(false, false));
         assert!(!should_divert(true, true));
+    }
+
+    #[test]
+    fn captionless_audio_bodies_are_accepted_for_dispatch() {
+        // Mirrors the gate in dispatch_inbound / dispatch_if_watched /
+        // record_personal_message: any non-blank body is posted, including the
+        // bare "[áudio]" fallback when transcription is unavailable.
+        fn accept(text: Option<&str>) -> bool {
+            text.map(str::trim)
+                .filter(|value| !value.is_empty())
+                .is_some()
+        }
+        assert!(accept(Some("[áudio]")));
+        assert!(accept(Some("[áudio] preciso de ajuda")));
+        assert!(!accept(None));
+        assert!(!accept(Some("   ")));
+    }
+
+    #[test]
+    fn unwrap_finds_audio_inside_associated_child() {
+        use whatsapp_rust::prelude::wa::message::AudioMessage;
+
+        let audio = whatsapp_rust::prelude::wa::Message {
+            audio_message: MessageField::some(AudioMessage {
+                seconds: Some(2),
+                ptt: Some(true),
+                mimetype: Some("audio/ogg; codecs=opus".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let enveloped = wrap_future_proof(
+            |message| whatsapp_rust::prelude::wa::Message {
+                associated_child_message: MessageField::some(message),
+                ..Default::default()
+            },
+            audio,
+        );
+        assert!(unwrap_inbound_message(&enveloped).audio_message.is_set());
+        assert!(message_text(&enveloped).is_none());
     }
 
     #[test]

@@ -24,6 +24,7 @@ use crate::{
         matches_group_query, message_text, observer_store_path, parse_group_id,
         resolve_sender_phone, validate_bearer_token, validate_webhook_url, webhook_http_client,
     },
+    transcribe::Transcriber,
     whatsapp::client::{Client, Jid},
 };
 use whatsapp_rust::wacore_binary::JidExt;
@@ -88,6 +89,7 @@ impl WhatsAppService {
         inbound_webhook: Option<InboundWebhook>,
         assistant: Option<crate::assistant::AssistantGate>,
         history: Arc<MessageHistory>,
+        transcriber: Arc<Transcriber>,
     ) -> whatsapp_rust::anyhow::Result<(Self, BotHandle)> {
         if let Some(parent) = database_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -199,12 +201,20 @@ impl WhatsAppService {
                 let assistant = assistant.clone();
                 let cues = cues_for_messages.clone();
                 let history = Arc::clone(&history_for_messages);
+                let transcriber = Arc::clone(&transcriber);
                 async move {
-                    record_seen(&history, Account::Primary, &ctx).await;
+                    let body = transcriber.display_text_for(&ctx).await;
+                    record_seen(&history, Account::Primary, &ctx, body.as_deref()).await;
                     note_direct_message(&cues, &ctx).await;
-                    dispatch_if_watched(&observers, &http, &ctx).await;
-                    dispatch_inbound(&http, inbound_webhook.as_ref(), &ctx, assistant.as_ref())
-                        .await;
+                    dispatch_if_watched(&observers, &http, &ctx, body.clone()).await;
+                    dispatch_inbound(
+                        &http,
+                        inbound_webhook.as_ref(),
+                        &ctx,
+                        assistant.as_ref(),
+                        body,
+                    )
+                    .await;
                 }
             })
             .build()

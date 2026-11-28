@@ -68,7 +68,12 @@ pub(crate) async fn resolve_sender_phone(ctx: &MessageContext) -> Option<String>
     }
 }
 
-pub async fn dispatch_if_watched(store: &ObserverStore, http: &Client, ctx: &MessageContext) {
+pub async fn dispatch_if_watched(
+    store: &ObserverStore,
+    http: &Client,
+    ctx: &MessageContext,
+    text: Option<String>,
+) {
     if !ctx.info.source.is_group {
         return;
     }
@@ -77,7 +82,7 @@ pub async fn dispatch_if_watched(store: &ObserverStore, http: &Client, ctx: &Mes
     let Some(observer) = store.get(&group_id).await else {
         return;
     };
-    let Some(text) = super::message_text(&ctx.message) else {
+    let Some(text) = text.filter(|value| !value.trim().is_empty()) else {
         return;
     };
 

@@ -163,10 +163,11 @@ do remetente; caso contrário vem `null`. `sender_id` continua sendo o JID
 original da mensagem.
 
 Se `INBOUND_WEBHOOK_URL` e `INBOUND_WEBHOOK_TOKEN` estiverem definidos, toda
-mensagem de texto recebida — conversa direta ou grupo — também é enviada para
-esse endpoint, com `Authorization: Bearer <token>`. Mensagens enviadas pela
-própria sessão (`from_me`) não disparam esse webhook. Os observers por grupo
-continuam independentes.
+mensagem de texto ou áudio recebida — conversa direta ou grupo — também é
+enviada para esse endpoint, com `Authorization: Bearer <token>`. Áudio vira
+`[áudio] <transcrição>` (ou só `[áudio]` se a transcrição local falhar).
+Mensagens enviadas pela própria sessão (`from_me`) não disparam esse webhook.
+Os observers por grupo continuam independentes.
 
 ```json
 {
@@ -195,10 +196,14 @@ guarda as mensagens das duas sessões em `message_history.db`, ao lado de
 - na sessão pessoal: só conversa direta, dos dois lados.
 
 Status, newsletter, reações e edições não entram. Mídia sem legenda vira um
-marcador como `[áudio]`, `[imagem]` ou `[documento: nome.pdf]`. Nada passa de
-24 horas: mensagens mais antigas não são gravadas, a leitura ignora o que
-passou da janela e uma limpeza a cada 10 minutos apaga as linhas vencidas.
-Mensagens de antes de o processo subir não entram.
+marcador como `[áudio]`, `[imagem]` ou `[documento: nome.pdf]`. Notas de voz
+são baixadas e transcritas localmente com whisper.cpp (português); o texto
+guardado e enviado aos webhooks fica `[áudio] <transcrição>`, ou só `[áudio]`
+se o modelo/ffmpeg/whisper estiverem ausentes, a nota for longa demais, ou a
+transcrição falhar/estourar o tempo. Nada passa de 24 horas: mensagens mais
+antigas não são gravadas, a leitura ignora o que passou da janela e uma
+limpeza a cada 10 minutos apaga as linhas vencidas. Mensagens de antes de o
+processo subir não entram.
 
 `GET /messages/recent?chat=&account=&limit=` — protegido; devolve as últimas
 mensagens de uma conversa, da mais antiga para a mais nova:
@@ -327,6 +332,29 @@ Com `MCP_TOKEN`, as ações do assistente existem em `POST /mcp` (`Authorization
 
 Exemplos prontos para a CLI do HTTPie estão em [`httpie/`](httpie/README.md).
 
+## Transcrição de áudio (local)
+
+Áudio recebido (PTT OGG/Opus tipicamente) é convertido com `ffmpeg` e
+transcrito com `whisper-cli` no próprio host — sem OpenAI, Groq ou HTTP STT.
+O resultado alimenta o histórico (`GET /messages/recent` / MCP
+`get_recent_messages`), o webhook de plantão, os group observers e o store do
+assistente pessoal.
+
+Variáveis (todas opcionais; os padrões batem com a imagem Docker):
+
+| Variável | Padrão | Notas |
+| --- | --- | --- |
+| `TRANSCRIBE_ENABLED` | `true` | `false`/`0`/`off` desliga e deixa `[áudio]` |
+| `WHISPER_MODEL_PATH` | `/opt/whisper/ggml-base.bin` | `base` multilíngue; aponte para `small` se montar outro arquivo |
+| `WHISPER_BIN` | `whisper-cli` | no `PATH` da imagem |
+| `FFMPEG_BIN` | `ffmpeg` | no `PATH` da imagem |
+| `TRANSCRIBE_TIMEOUT_SECS` | `45` | mata ffmpeg/whisper se passarem do limite |
+| `TRANSCRIBE_MAX_SECONDS` | `120` | ignora notas mais longas que isso |
+| `WHISPER_THREADS` | `2` | modestos para não esgotar a VPS |
+
+Idioma fixo: `pt`. Logs registram `message_id`, duração, motivo de falha e
+tempo decorrido — nunca os bytes do áudio nem o texto completo da transcrição.
+
 ## Docker
 
 ```bash
@@ -336,6 +364,16 @@ docker compose up --build
 
 O Compose monta `./data` em `/app/data`, portanto a sessão WhatsApp e os
 webhooks de grupo sobreviverão à recriação do container.
+
+A imagem runtime (`debian:bookworm-slim`) inclui `ffmpeg`, `whisper-cli`
+(compilado de whisper.cpp **v1.9.6** num estágio separado) e o modelo
+multilíngue `ggml-base.bin` (~142 MB, SHA-256 `60ed5bc3…` verificado no build a
+partir de [ggerganov/whisper.cpp](https://huggingface.co/ggerganov/whisper.cpp)).
+Tamanho medido localmente (linux/arm64, 28/11/2026): **687 MB** no total (~142 MB
+do modelo, o resto é debian-slim, a cadeia do ffmpeg e o binário Rust). O modelo
+`small` não vai na imagem; monte-o e aponte `WHISPER_MODEL_PATH` se precisar.
+Estágios de whisper/modelo ficam em cache do Buildx e não recompilam a cada
+mudança de `src/`.
 
 ## Deploy
 
