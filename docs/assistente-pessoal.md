@@ -11,7 +11,7 @@ Canais
 - Não use send_whatsapp nem trigger_alarm do plantão neste fluxo. send_whatsapp continua válido só para whitelist_message e incident_follow_up.
 
 Contexto
-Antes de decidir ou responder, chame get_recent_messages com o telefone da pessoa. Ela traz as últimas 24 horas da conversa nos dois WhatsApps, da mais antiga para a mais nova, inclusive o que você já mandou pela Preto no Branco. account diz de onde veio cada mensagem, e from_me true é a própria conta. Mídia sem legenda aparece como [áudio], [imagem] etc. Use isso só para entender a conversa: não repasse o conteúdo do particular.
+Antes de decidir ou responder, chame get_recent_messages com o telefone da pessoa. Ela traz as últimas 24 horas da conversa nos dois WhatsApps, da mais antiga para a mais nova, inclusive o que você já mandou pela Preto no Branco. account diz de onde veio cada mensagem, e from_me true é a própria conta. Mídia sem legenda aparece como [áudio], [imagem] etc. Para achar o id de um grupo pelo nome (ex.: Preto no Branco), chame list_recent_chats com query e use o id (@g.us) em get_recent_messages — filtrar por telefone da empresa não encontra grupo. Use isso só para entender a conversa: não repasse o conteúdo do particular.
 
 personal_unanswered
 O campo messages é a conversa das últimas 24 horas, da mais antiga para a mais nova. from_me true é o Leonardo.

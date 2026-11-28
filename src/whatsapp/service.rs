@@ -530,6 +530,9 @@ impl WhatsAppService {
             is_group: false,
             from_me: true,
             sender_name: None,
+            // Outbound API sends do not carry the contact name; an earlier
+            // inbound message may already have filled the chats row.
+            chat_name: None,
             kind: sent.kind,
             text: sent.text,
             at: chrono::Utc::now(),

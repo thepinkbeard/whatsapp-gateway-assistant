@@ -190,6 +190,7 @@ fn protected_router(personal_enabled: bool, api_key: Arc<str>) -> Router<AppStat
         .route("/whatsapp/qr", get(api::whatsapp::qr_code))
         .route("/groups", get(api::groups::list_groups))
         .route("/messages/recent", get(api::history::recent_messages))
+        .route("/messages/chats", get(api::history::recent_chats))
         .route(
             "/group-observers",
             put(api::observers::upsert_observer)
