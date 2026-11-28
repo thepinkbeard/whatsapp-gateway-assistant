@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::{
     AppState,
-    api::{assistant, history},
+    api::{assistant, history, messages},
 };
 
 #[derive(Clone)]
@@ -80,6 +80,20 @@ struct RecentParams {
     limit: Option<usize>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SendImageParams {
+    /// Telefone com DDI. Só os dígitos importam.
+    to: String,
+    /// URL HTTPS da imagem em um host de MEDIA_ALLOWED_HOSTS. Baixada na hora do envio.
+    url: String,
+    /// Legenda opcional da imagem.
+    #[serde(default)]
+    caption: Option<String>,
+    /// Id da mensagem recebida que esta resposta cita. Vazio: envia sem citação.
+    #[serde(default)]
+    reply_to: Option<String>,
+}
+
 #[tool_router]
 impl GatewayMcp {
     #[tool(
@@ -113,6 +127,29 @@ impl GatewayMcp {
             &self.state,
             &params.to,
             &params.message,
+            params.reply_to.as_deref(),
+        )
+        .await
+        {
+            Ok(message_id) => {
+                json_ok(&json!({ "sent": true, "to": params.to, "message_id": message_id }))
+            }
+            Err(error) => tool_error(error.to_string()),
+        }
+    }
+
+    #[tool(
+        description = "Baixa uma imagem por HTTPS (host em MEDIA_ALLOWED_HOSTS) e envia pelo WhatsApp da Preto no Branco. Use para snapshots com URL temporária. caption e reply_to são opcionais."
+    )]
+    async fn send_image(
+        &self,
+        Parameters(params): Parameters<SendImageParams>,
+    ) -> Result<CallToolResult, McpError> {
+        match messages::perform_send_image(
+            &self.state,
+            &params.to,
+            &params.url,
+            params.caption,
             params.reply_to.as_deref(),
         )
         .await
@@ -177,4 +214,55 @@ fn tool_error(message: impl Into<String>) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::error(vec![ContentBlock::text(
         message.into(),
     )]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SendImageParams;
+    use schemars::schema_for;
+    use serde_json::Value;
+
+    #[test]
+    fn send_image_schema_exposes_to_url_caption_and_reply_to() {
+        let schema = schema_for!(SendImageParams);
+        let json = serde_json::to_value(schema).expect("schema json");
+        let properties = json
+            .pointer("/properties")
+            .and_then(Value::as_object)
+            .expect("properties");
+        for key in ["to", "url", "caption", "reply_to"] {
+            assert!(
+                properties.contains_key(key),
+                "missing schema property {key}"
+            );
+        }
+        let required = json
+            .pointer("/required")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert!(required.iter().any(|value| value.as_str() == Some("to")));
+        assert!(required.iter().any(|value| value.as_str() == Some("url")));
+        assert!(
+            !required
+                .iter()
+                .any(|value| value.as_str() == Some("caption"))
+        );
+        assert!(
+            !required
+                .iter()
+                .any(|value| value.as_str() == Some("reply_to"))
+        );
+    }
+
+    #[test]
+    fn send_image_params_deserialize_optional_fields() {
+        let params: SendImageParams = serde_json::from_value(serde_json::json!({
+            "to": "5551999999999",
+            "url": "https://ha.example.com/snap.jpg?token=secret"
+        }))
+        .unwrap();
+        assert!(params.caption.is_none());
+        assert!(params.reply_to.is_none());
+    }
 }

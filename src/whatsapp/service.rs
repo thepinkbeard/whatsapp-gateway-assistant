@@ -412,6 +412,53 @@ impl WhatsAppService {
         self.send_message(phone, message, sent).await
     }
 
+    /// Encrypts and uploads an image to WhatsApp's CDN, then sends it with an
+    /// optional caption. When `reply_to` matches a remembered inbound DM, the
+    /// image quotes that message; otherwise it is sent without a quote.
+    pub async fn send_image(
+        &self,
+        phone: String,
+        image: Vec<u8>,
+        caption: Option<String>,
+        mimetype: Option<String>,
+        reply_to: Option<String>,
+    ) -> Result<String, AppError> {
+        let masked_phone = mask_phone(&phone);
+        if !self.client.is_connected() {
+            warn!(phone = %masked_phone, "WhatsApp image rejected because it is disconnected");
+            return Err(AppError::WhatsAppNotConnected);
+        }
+        let size = image.len();
+        let upload = self
+            .client
+            .upload(
+                image,
+                whatsapp_rust::wacore::download::MediaType::Image,
+                whatsapp_rust::upload::UploadOptions::default(),
+            )
+            .await
+            .map_err(|error| {
+                error!(phone = %masked_phone, size, error = %error, "WhatsApp image upload failed");
+                AppError::WhatsAppSendFailed
+            })?;
+        info!(phone = %masked_phone, size, "WhatsApp image uploaded");
+        let context_info = self.quote_context(reply_to.as_deref()).await;
+        let sent = Sent::new(
+            "image",
+            caption.clone().unwrap_or_else(|| "[imagem]".to_owned()),
+        );
+        let message = whatsapp_rust::media::image_message(
+            upload,
+            whatsapp_rust::media::ImageOptions {
+                caption,
+                mimetype,
+                context_info,
+                ..Default::default()
+            },
+        );
+        self.send_message(phone, message, sent).await
+    }
+
     async fn send_message(
         &self,
         phone: String,
@@ -505,6 +552,21 @@ impl WhatsAppService {
                     "Reply target was not available; sending without quote"
                 );
                 wa::Message::text(message)
+            }
+        }
+    }
+
+    async fn quote_context(&self, reply_to: Option<&str>) -> Option<Box<wa::ContextInfo>> {
+        let reply_to = reply_to.map(str::trim).filter(|id| !id.is_empty())?;
+        let quote = self.cues.quotes.read().await.get(reply_to).cloned();
+        match quote.and_then(|quote| quote_context_info(&quote)) {
+            Some(context) => Some(Box::new(context)),
+            None => {
+                warn!(
+                    reply_to,
+                    "Reply target was not available; sending image without quote"
+                );
+                None
             }
         }
     }
@@ -631,16 +693,20 @@ async fn note_direct_message(cues: &ConversationCues, ctx: &MessageContext) {
 }
 
 fn message_replying_to(text: String, quote: &StoredQuote) -> Option<wa::Message> {
+    let context = quote_context_info(quote)?;
+    Some(wa::Message::text_with_context(text, context))
+}
+
+fn quote_context_info(quote: &StoredQuote) -> Option<wa::ContextInfo> {
     let sender = quote.sender_jid.parse::<Jid>().ok()?;
     let chat = quote.chat_jid.parse::<Jid>().ok()?;
-    let context = build_quote_context_with_info(
+    Some(build_quote_context_with_info(
         quote.message_id.clone(),
         &sender,
         &chat,
         &chat,
         &wa::Message::text(quote.text.clone()),
-    );
-    Some(wa::Message::text_with_context(text, context))
+    ))
 }
 
 fn quick_reply_message(message: String, buttons: Vec<(String, String)>) -> wa::Message {
