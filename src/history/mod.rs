@@ -1,0 +1,599 @@
+//! The last 24 hours of WhatsApp messages, kept so a bot can read a whole
+//! conversation instead of one isolated message. Older rows are deleted.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration as StdDuration,
+};
+
+use chrono::{DateTime, Duration, TimeZone, Utc};
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+use tracing::{info, warn};
+use whatsapp_rust::prelude::{Jid, MessageContext, MessageExt, wa};
+use whatsapp_rust::wacore_binary::JidExt;
+
+use crate::{
+    error::AppError,
+    observer::{message_text, phone_from_jids, resolve_sender_phone},
+    whatsapp::service::normalize_phone,
+};
+
+/// How long a message stays in the database.
+pub const RETENTION: Duration = Duration::hours(24);
+pub const DEFAULT_LIMIT: usize = 30;
+pub const MAX_LIMIT: usize = 200;
+const PRUNE_EVERY: StdDuration = StdDuration::from_secs(10 * 60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Account {
+    /// The Preto no Branco session, which sends and receives.
+    Primary,
+    /// The read-only personal session.
+    Personal,
+}
+
+impl Account {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::Personal => "personal",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "primary" => Some(Self::Primary),
+            "personal" => Some(Self::Personal),
+            _ => None,
+        }
+    }
+}
+
+/// Which session a lookup reads. `None` reads both.
+pub fn parse_account(value: Option<&str>) -> Result<Option<Account>, AppError> {
+    match value.map(str::trim).filter(|value| !value.is_empty()) {
+        None | Some("all") => Ok(None),
+        Some(value) => Account::parse(value)
+            .map(Some)
+            .ok_or(AppError::InvalidRequest(
+                "account must be primary, personal or all",
+            )),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewMessage {
+    pub account: Account,
+    pub message_id: String,
+    pub chat_id: String,
+    /// Direct chat: the other person's phone. Group: the sender's phone.
+    pub phone: Option<String>,
+    pub is_group: bool,
+    pub from_me: bool,
+    pub sender_name: Option<String>,
+    pub kind: &'static str,
+    pub text: String,
+    pub at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StoredMessage {
+    pub account: Account,
+    pub message_id: String,
+    pub chat_id: String,
+    pub phone: Option<String>,
+    pub is_group: bool,
+    pub from_me: bool,
+    pub sender_name: Option<String>,
+    pub kind: String,
+    pub text: String,
+    pub timestamp: DateTime<Utc>,
+}
+
+/// A conversation to read: a direct chat by phone, or any chat by its JID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChatFilter {
+    Phone(String),
+    ChatId(String),
+}
+
+impl ChatFilter {
+    /// Accepts a phone (`+55 51 99999-9999`), a phone JID
+    /// (`5551999999999@s.whatsapp.net`), a group or a LID JID.
+    pub fn parse(value: &str) -> Result<Self, AppError> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(AppError::InvalidRequest("chat must not be empty"));
+        }
+        let Some((user, server)) = value.split_once('@') else {
+            return normalize_phone(value).map(Self::Phone);
+        };
+        if server == "s.whatsapp.net" || server == "c.us" {
+            let user = user.split([':', '.']).next().unwrap_or(user);
+            return normalize_phone(user).map(Self::Phone);
+        }
+        let jid: Jid = value
+            .parse()
+            .map_err(|_| AppError::InvalidRequest("chat is not a valid phone or chat id"))?;
+        Ok(Self::ChatId(jid.to_string()))
+    }
+}
+
+pub struct MessageHistory {
+    connection: Arc<Mutex<Connection>>,
+}
+
+pub fn history_path(database_path: &Path) -> PathBuf {
+    database_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("message_history.db")
+}
+
+impl MessageHistory {
+    pub fn open(path: &Path) -> Result<Self, AppError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                tracing::error!(error = %error, path = %path.display(), "Message history directory could not be created");
+                AppError::StorageFailed
+            })?;
+        }
+        let connection = Connection::open(path).map_err(|error| {
+            tracing::error!(error = %error, path = %path.display(), "Message history could not be opened");
+            AppError::StorageFailed
+        })?;
+        Self::with_connection(connection)
+    }
+
+    #[cfg(test)]
+    pub fn in_memory() -> Self {
+        Self::with_connection(Connection::open_in_memory().unwrap()).unwrap()
+    }
+
+    fn with_connection(connection: Connection) -> Result<Self, AppError> {
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA synchronous = NORMAL;
+                 CREATE TABLE IF NOT EXISTS messages (
+                     account TEXT NOT NULL,
+                     message_id TEXT NOT NULL,
+                     chat_id TEXT NOT NULL,
+                     phone TEXT,
+                     is_group INTEGER NOT NULL,
+                     from_me INTEGER NOT NULL,
+                     sender_name TEXT,
+                     kind TEXT NOT NULL,
+                     text TEXT NOT NULL,
+                     at_ms INTEGER NOT NULL,
+                     PRIMARY KEY (account, message_id)
+                 );
+                 CREATE INDEX IF NOT EXISTS messages_by_phone ON messages (phone, at_ms);
+                 CREATE INDEX IF NOT EXISTS messages_by_chat ON messages (chat_id, at_ms);
+                 CREATE INDEX IF NOT EXISTS messages_by_time ON messages (at_ms);",
+            )
+            .map_err(storage_error)?;
+        Ok(Self {
+            connection: Arc::new(Mutex::new(connection)),
+        })
+    }
+
+    /// Stores a message. Ids already stored, and anything older than the
+    /// retention window (history sync, clock skew), are ignored.
+    pub async fn record(&self, message: NewMessage, now: DateTime<Utc>) -> Result<(), AppError> {
+        if message.message_id.trim().is_empty() || message.at < now - RETENTION {
+            return Ok(());
+        }
+        self.blocking(move |connection| {
+            connection.execute(
+                "INSERT OR IGNORE INTO messages
+                     (account, message_id, chat_id, phone, is_group, from_me, sender_name, kind, text, at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    message.account.as_str(),
+                    message.message_id,
+                    message.chat_id,
+                    message.phone,
+                    message.is_group,
+                    message.from_me,
+                    message.sender_name,
+                    message.kind,
+                    message.text,
+                    message.at.timestamp_millis(),
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// The last `limit` messages of one conversation inside the retention
+    /// window, oldest first. A phone lookup only reads direct chats.
+    pub async fn recent(
+        &self,
+        chat: ChatFilter,
+        account: Option<Account>,
+        limit: usize,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<StoredMessage>, AppError> {
+        let limit = limit.clamp(1, MAX_LIMIT) as i64;
+        let cutoff = (now - RETENTION).timestamp_millis();
+        let account = account.map(Account::as_str);
+        self.blocking(move |connection| {
+            let (filter, key) = match &chat {
+                ChatFilter::Phone(phone) => ("phone = ?1 AND is_group = 0", phone.as_str()),
+                ChatFilter::ChatId(chat_id) => ("chat_id = ?1", chat_id.as_str()),
+            };
+            let sql = format!(
+                "SELECT account, message_id, chat_id, phone, is_group, from_me, sender_name, kind, text, at_ms
+                 FROM messages
+                 WHERE {filter} AND at_ms >= ?2 AND (?3 IS NULL OR account = ?3)
+                 ORDER BY at_ms DESC, rowid DESC
+                 LIMIT ?4"
+            );
+            let mut statement = connection.prepare_cached(&sql)?;
+            let rows = statement.query_map(params![key, cutoff, account, limit], |row| {
+                let account: String = row.get(0)?;
+                let at_ms: i64 = row.get(9)?;
+                Ok(StoredMessage {
+                    account: Account::parse(&account).unwrap_or(Account::Primary),
+                    message_id: row.get(1)?,
+                    chat_id: row.get(2)?,
+                    phone: row.get(3)?,
+                    is_group: row.get(4)?,
+                    from_me: row.get(5)?,
+                    sender_name: row.get(6)?,
+                    kind: row.get(7)?,
+                    text: row.get(8)?,
+                    timestamp: Utc
+                        .timestamp_millis_opt(at_ms)
+                        .single()
+                        .unwrap_or_default(),
+                })
+            })?;
+            let mut messages = rows.collect::<Result<Vec<_>, _>>()?;
+            messages.reverse();
+            Ok(messages)
+        })
+        .await
+    }
+
+    /// Deletes everything older than the retention window.
+    pub async fn prune(&self, now: DateTime<Utc>) -> Result<usize, AppError> {
+        let cutoff = (now - RETENTION).timestamp_millis();
+        self.blocking(move |connection| {
+            connection.execute("DELETE FROM messages WHERE at_ms < ?1", params![cutoff])
+        })
+        .await
+    }
+
+    async fn blocking<T, F>(&self, work: F) -> Result<T, AppError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
+    {
+        let connection = Arc::clone(&self.connection);
+        tokio::task::spawn_blocking(move || {
+            let connection = connection.lock().map_err(|_| AppError::StorageFailed)?;
+            work(&connection).map_err(storage_error)
+        })
+        .await
+        .map_err(|_| AppError::StorageFailed)?
+    }
+}
+
+fn storage_error(error: rusqlite::Error) -> AppError {
+    tracing::error!(error = %error, "Message history query failed");
+    AppError::StorageFailed
+}
+
+pub async fn run_prune_loop(history: Arc<MessageHistory>) {
+    let mut ticker = tokio::time::interval(PRUNE_EVERY);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticker.tick().await;
+        match history.prune(Utc::now()).await {
+            Ok(0) => {}
+            Ok(removed) => info!(removed, "Old messages removed from history"),
+            Err(error) => warn!(error = %error, "Message history prune failed"),
+        }
+    }
+}
+
+/// Text kept for a message, with its kind. Media without caption becomes a
+/// short placeholder so the bot knows something was sent. Reactions, edits
+/// and other protocol messages return `None`.
+pub fn describe(message: &wa::Message) -> Option<(&'static str, String)> {
+    let base = message.get_base_message();
+    let kind = if base.image_message.is_set() {
+        "image"
+    } else if base.video_message.is_set() || base.ptv_message.is_set() {
+        "video"
+    } else if base.audio_message.is_set() {
+        "audio"
+    } else if base.document_message.is_set() {
+        "document"
+    } else if base.sticker_message.is_set() {
+        "sticker"
+    } else if base.location_message.is_set() || base.live_location_message.is_set() {
+        "location"
+    } else if base.contact_message.is_set() || base.contacts_array_message.is_set() {
+        "contact"
+    } else {
+        "text"
+    };
+    if let Some(text) = message_text(message) {
+        return Some((kind, text));
+    }
+    let placeholder = match kind {
+        "image" => "[imagem]".to_owned(),
+        "video" => "[vídeo]".to_owned(),
+        "audio" => "[áudio]".to_owned(),
+        "document" => match base
+            .document_message
+            .as_option()
+            .and_then(|document| document.file_name.clone())
+        {
+            Some(name) => format!("[documento: {name}]"),
+            None => "[documento]".to_owned(),
+        },
+        "sticker" => "[figurinha]".to_owned(),
+        "location" => "[localização]".to_owned(),
+        "contact" => match base
+            .contact_message
+            .as_option()
+            .and_then(|contact| contact.display_name.clone())
+        {
+            Some(name) => format!("[contato: {name}]"),
+            None => "[contato]".to_owned(),
+        },
+        _ => return None,
+    };
+    Some((kind, placeholder))
+}
+
+/// Status, newsletters and broadcast lists are not conversations.
+pub fn is_conversation(chat: &Jid) -> bool {
+    !chat.is_newsletter()
+        && !chat.is_broadcast_list()
+        && !chat.is_status_broadcast()
+        && !chat.is_psa()
+}
+
+/// The phone of the other person in a direct chat, or of the sender in a group.
+pub async fn counterpart_phone(ctx: &MessageContext) -> Option<String> {
+    let source = &ctx.info.source;
+    if source.is_from_me && !source.is_group {
+        if let Some(phone) = phone_from_jids(&source.chat, source.recipient_alt.as_ref()) {
+            return Some(phone);
+        }
+        if let Some(recipient) = source.recipient.as_ref()
+            && let Some(phone) = phone_from_jids(recipient, source.recipient_alt.as_ref())
+        {
+            return Some(phone);
+        }
+    }
+    if let Some(phone) = phone_from_jids(&source.sender, source.sender_alt.as_ref()) {
+        return Some(phone);
+    }
+    resolve_sender_phone(ctx)
+        .await
+        .or_else(|| phone_from_jids(&source.chat, source.sender_alt.as_ref()))
+}
+
+/// Stores a message seen by a session. Failures are logged, never raised:
+/// history is context, not delivery.
+pub async fn record_seen(history: &MessageHistory, account: Account, ctx: &MessageContext) {
+    let source = &ctx.info.source;
+    if !is_conversation(&source.chat) {
+        return;
+    }
+    let Some((kind, text)) = describe(&ctx.message) else {
+        return;
+    };
+    let phone = counterpart_phone(ctx)
+        .await
+        .and_then(|phone| normalize_phone(&phone).ok());
+    let sender_name = Some(ctx.info.push_name.trim())
+        .filter(|name| !name.is_empty())
+        .map(ToOwned::to_owned);
+    let message = NewMessage {
+        account,
+        message_id: ctx.info.id.clone(),
+        chat_id: source.chat.to_string(),
+        phone,
+        is_group: source.is_group,
+        from_me: source.is_from_me,
+        sender_name,
+        kind,
+        text,
+        at: ctx.info.timestamp,
+    };
+    if let Err(error) = history.record(message, Utc::now()).await {
+        warn!(error = %error, "Message was not stored in history");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use whatsapp_rust::prelude::*;
+
+    fn message(id: &str, phone: &str, at: DateTime<Utc>) -> NewMessage {
+        NewMessage {
+            account: Account::Primary,
+            message_id: id.to_owned(),
+            chat_id: format!("{phone}@s.whatsapp.net"),
+            phone: Some(phone.to_owned()),
+            is_group: false,
+            from_me: false,
+            sender_name: Some("Ana".to_owned()),
+            kind: "text",
+            text: format!("texto {id}"),
+            at,
+        }
+    }
+
+    fn now() -> DateTime<Utc> {
+        "2026-11-28T12:00:00Z".parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn returns_the_latest_messages_oldest_first() {
+        let history = MessageHistory::in_memory();
+        for minute in 0..5 {
+            history
+                .record(
+                    message(
+                        &format!("M{minute}"),
+                        "555199999999",
+                        now() - Duration::minutes(10 - minute),
+                    ),
+                    now(),
+                )
+                .await
+                .unwrap();
+        }
+        let messages = history
+            .recent(ChatFilter::Phone("555199999999".into()), None, 3, now())
+            .await
+            .unwrap();
+        let ids: Vec<_> = messages.iter().map(|m| m.message_id.as_str()).collect();
+        assert_eq!(ids, ["M2", "M3", "M4"]);
+    }
+
+    #[tokio::test]
+    async fn ignores_and_prunes_messages_older_than_a_day() {
+        let history = MessageHistory::in_memory();
+        history
+            .record(
+                message("OLD", "555199999999", now() - Duration::hours(25)),
+                now(),
+            )
+            .await
+            .unwrap();
+        history
+            .record(
+                message("EDGE", "555199999999", now() - Duration::hours(23)),
+                now(),
+            )
+            .await
+            .unwrap();
+        let later = now() + Duration::hours(2);
+        assert_eq!(history.prune(later).await.unwrap(), 1);
+        let messages = history
+            .recent(ChatFilter::Phone("555199999999".into()), None, 10, later)
+            .await
+            .unwrap();
+        assert!(messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn phone_lookup_skips_groups_and_filters_by_account() {
+        let history = MessageHistory::in_memory();
+        history
+            .record(message("DM", "555199999999", now()), now())
+            .await
+            .unwrap();
+        let mut group = message("G", "555199999999", now());
+        group.is_group = true;
+        group.chat_id = "120363021033254949@g.us".into();
+        history.record(group, now()).await.unwrap();
+        let mut personal = message("P", "555199999999", now());
+        personal.account = Account::Personal;
+        history.record(personal, now()).await.unwrap();
+
+        let all = history
+            .recent(ChatFilter::Phone("555199999999".into()), None, 10, now())
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 2);
+        let primary = history
+            .recent(
+                ChatFilter::Phone("555199999999".into()),
+                Some(Account::Primary),
+                10,
+                now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(primary.len(), 1);
+        assert_eq!(primary[0].message_id, "DM");
+        let group = history
+            .recent(
+                ChatFilter::ChatId("120363021033254949@g.us".into()),
+                None,
+                10,
+                now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(group.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_repeated_id_is_stored_once() {
+        let history = MessageHistory::in_memory();
+        history
+            .record(message("A", "555199999999", now()), now())
+            .await
+            .unwrap();
+        history
+            .record(message("A", "555199999999", now()), now())
+            .await
+            .unwrap();
+        let messages = history
+            .recent(ChatFilter::Phone("555199999999".into()), None, 10, now())
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+    }
+
+    #[test]
+    fn chat_filter_accepts_phones_and_jids() {
+        assert_eq!(
+            ChatFilter::parse("+55 (51) 99999-9999").unwrap(),
+            ChatFilter::Phone("555199999999".into())
+        );
+        assert_eq!(
+            ChatFilter::parse("5551999999999@s.whatsapp.net").unwrap(),
+            ChatFilter::Phone("555199999999".into())
+        );
+        assert_eq!(
+            ChatFilter::parse("120363021033254949@g.us").unwrap(),
+            ChatFilter::ChatId("120363021033254949@g.us".into())
+        );
+        assert!(ChatFilter::parse("").is_err());
+        assert!(ChatFilter::parse("abc").is_err());
+    }
+
+    #[test]
+    fn account_filter_defaults_to_all() {
+        assert_eq!(parse_account(None).unwrap(), None);
+        assert_eq!(parse_account(Some("all")).unwrap(), None);
+        assert_eq!(
+            parse_account(Some("personal")).unwrap(),
+            Some(Account::Personal)
+        );
+        assert!(parse_account(Some("other")).is_err());
+    }
+
+    #[test]
+    fn media_without_caption_becomes_a_placeholder() {
+        let audio = wa::Message {
+            audio_message: whatsapp_rust::prelude::MessageField::some(
+                wa::message::AudioMessage::default(),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(describe(&audio), Some(("audio", "[áudio]".to_owned())));
+        assert_eq!(
+            describe(&wa::Message::text("oi".to_owned())),
+            Some(("text", "oi".to_owned()))
+        );
+        assert_eq!(describe(&wa::Message::default()), None);
+    }
+}
