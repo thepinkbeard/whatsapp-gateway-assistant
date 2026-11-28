@@ -12,6 +12,34 @@ pub struct Config {
     pub personal: Option<PersonalSettings>,
     pub mcp: Option<McpSettings>,
     pub media: MediaSettings,
+    pub transcribe: TranscribeSettings,
+}
+
+/// Local whisper.cpp transcription of inbound voice notes. All fields optional
+/// via env; defaults work with the baked Docker image paths.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TranscribeSettings {
+    pub enabled: bool,
+    pub model_path: PathBuf,
+    pub whisper_bin: PathBuf,
+    pub ffmpeg_bin: PathBuf,
+    pub timeout: Duration,
+    pub max_seconds: u64,
+    pub threads: u32,
+}
+
+impl Default for TranscribeSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            model_path: PathBuf::from("/opt/whisper/ggml-base.bin"),
+            whisper_bin: PathBuf::from("whisper-cli"),
+            ffmpeg_bin: PathBuf::from("ffmpeg"),
+            timeout: Duration::from_secs(45),
+            max_seconds: 120,
+            threads: 2,
+        }
+    }
 }
 
 /// Where `POST /message/video` and `POST /message/image` may download from.
@@ -73,6 +101,12 @@ pub enum ConfigError {
     InvalidMcpHosts,
     #[error("MEDIA_MAX_MB must be a positive integer up to 64")]
     InvalidMediaMax,
+    #[error("TRANSCRIBE_TIMEOUT_SECS must be a positive integer")]
+    InvalidTranscribeTimeout,
+    #[error("TRANSCRIBE_MAX_SECONDS must be a positive integer")]
+    InvalidTranscribeMaxSeconds,
+    #[error("WHISPER_THREADS must be a positive integer")]
+    InvalidWhisperThreads,
 }
 
 impl Config {
@@ -99,6 +133,7 @@ impl Config {
             env::var("MEDIA_ALLOWED_HOSTS").ok(),
             env::var("MEDIA_MAX_MB").ok(),
         )?;
+        let transcribe = transcribe_from_env()?;
 
         Ok(Self {
             host,
@@ -111,8 +146,92 @@ impl Config {
             personal,
             mcp,
             media,
+            transcribe,
         })
     }
+}
+
+pub fn transcribe_from_parts(
+    enabled: Option<String>,
+    model_path: Option<String>,
+    whisper_bin: Option<String>,
+    ffmpeg_bin: Option<String>,
+    timeout_secs: Option<String>,
+    max_seconds: Option<String>,
+    threads: Option<String>,
+) -> Result<TranscribeSettings, ConfigError> {
+    let defaults = TranscribeSettings::default();
+    let enabled = match enabled.map(|value| value.trim().to_owned()) {
+        None => defaults.enabled,
+        Some(value) if value.is_empty() => defaults.enabled,
+        Some(value) => !matches!(
+            value.to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+    };
+    let model_path = match model_path.map(|value| value.trim().to_owned()) {
+        None => defaults.model_path,
+        Some(value) if value.is_empty() => defaults.model_path,
+        Some(value) => PathBuf::from(value),
+    };
+    let whisper_bin = match whisper_bin.map(|value| value.trim().to_owned()) {
+        None => defaults.whisper_bin,
+        Some(value) if value.is_empty() => defaults.whisper_bin,
+        Some(value) => PathBuf::from(value),
+    };
+    let ffmpeg_bin = match ffmpeg_bin.map(|value| value.trim().to_owned()) {
+        None => defaults.ffmpeg_bin,
+        Some(value) if value.is_empty() => defaults.ffmpeg_bin,
+        Some(value) => PathBuf::from(value),
+    };
+    let timeout_secs = match timeout_secs.map(|value| value.trim().to_owned()) {
+        None => defaults.timeout.as_secs(),
+        Some(value) if value.is_empty() => defaults.timeout.as_secs(),
+        Some(value) => value
+            .parse::<u64>()
+            .ok()
+            .filter(|value| *value > 0)
+            .ok_or(ConfigError::InvalidTranscribeTimeout)?,
+    };
+    let max_seconds = match max_seconds.map(|value| value.trim().to_owned()) {
+        None => defaults.max_seconds,
+        Some(value) if value.is_empty() => defaults.max_seconds,
+        Some(value) => value
+            .parse::<u64>()
+            .ok()
+            .filter(|value| *value > 0)
+            .ok_or(ConfigError::InvalidTranscribeMaxSeconds)?,
+    };
+    let threads = match threads.map(|value| value.trim().to_owned()) {
+        None => defaults.threads,
+        Some(value) if value.is_empty() => defaults.threads,
+        Some(value) => value
+            .parse::<u32>()
+            .ok()
+            .filter(|value| *value > 0)
+            .ok_or(ConfigError::InvalidWhisperThreads)?,
+    };
+    Ok(TranscribeSettings {
+        enabled,
+        model_path,
+        whisper_bin,
+        ffmpeg_bin,
+        timeout: Duration::from_secs(timeout_secs),
+        max_seconds,
+        threads,
+    })
+}
+
+fn transcribe_from_env() -> Result<TranscribeSettings, ConfigError> {
+    transcribe_from_parts(
+        env::var("TRANSCRIBE_ENABLED").ok(),
+        env::var("WHISPER_MODEL_PATH").ok(),
+        env::var("WHISPER_BIN").ok(),
+        env::var("FFMPEG_BIN").ok(),
+        env::var("TRANSCRIBE_TIMEOUT_SECS").ok(),
+        env::var("TRANSCRIBE_MAX_SECONDS").ok(),
+        env::var("WHISPER_THREADS").ok(),
+    )
 }
 
 pub fn media_from_parts(
@@ -267,7 +386,48 @@ pub fn inbound_webhook_from_parts(
 
 #[cfg(test)]
 mod tests {
-    use super::{inbound_webhook_from_parts, media_from_parts};
+    use std::time::Duration;
+
+    use super::{
+        TranscribeSettings, inbound_webhook_from_parts, media_from_parts, transcribe_from_parts,
+    };
+
+    #[test]
+    fn transcribe_defaults_when_vars_are_unset() {
+        let settings = transcribe_from_parts(None, None, None, None, None, None, None).unwrap();
+        assert_eq!(settings, TranscribeSettings::default());
+        assert!(settings.enabled);
+        assert_eq!(
+            settings.model_path.as_os_str(),
+            "/opt/whisper/ggml-base.bin"
+        );
+        assert_eq!(settings.timeout, Duration::from_secs(45));
+        assert_eq!(settings.max_seconds, 120);
+        assert_eq!(settings.threads, 2);
+    }
+
+    #[test]
+    fn transcribe_parses_optional_overrides() {
+        let settings = transcribe_from_parts(
+            Some("false".to_owned()),
+            Some("/models/ggml-small.bin".to_owned()),
+            Some("/usr/local/bin/whisper-cli".to_owned()),
+            Some("/usr/bin/ffmpeg".to_owned()),
+            Some("30".to_owned()),
+            Some("60".to_owned()),
+            Some("4".to_owned()),
+        )
+        .unwrap();
+        assert!(!settings.enabled);
+        assert_eq!(settings.model_path.as_os_str(), "/models/ggml-small.bin");
+        assert_eq!(settings.timeout, Duration::from_secs(30));
+        assert_eq!(settings.max_seconds, 60);
+        assert_eq!(settings.threads, 4);
+        assert!(
+            transcribe_from_parts(None, None, None, None, Some("0".to_owned()), None, None)
+                .is_err()
+        );
+    }
 
     #[test]
     fn media_hosts_are_optional_and_normalized() {
