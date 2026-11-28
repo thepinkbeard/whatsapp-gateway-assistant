@@ -8,7 +8,7 @@ use std::{
 };
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use whatsapp_rust::prelude::{Jid, MessageContext, MessageExt, wa};
@@ -74,6 +74,9 @@ pub struct NewMessage {
     pub is_group: bool,
     pub from_me: bool,
     pub sender_name: Option<String>,
+    /// Group subject or contact push name when known. Kept on the chats table
+    /// so `list_recent_chats` can filter by name without re-querying WhatsApp.
+    pub chat_name: Option<String>,
     pub kind: &'static str,
     pub text: String,
     pub at: DateTime<Utc>,
@@ -90,6 +93,21 @@ pub struct StoredMessage {
     pub sender_name: Option<String>,
     pub kind: String,
     pub text: String,
+    pub timestamp: DateTime<Utc>,
+}
+
+/// One conversation that had traffic inside the retention window.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StoredChat {
+    pub account: Account,
+    /// Direct chat: normalized phone (same form `get_recent_messages` accepts).
+    /// Group: the `@g.us` chat id.
+    pub id: String,
+    /// Group subject or contact push name when the gateway has seen one.
+    /// `null` when only outbound traffic was stored, or a group subject lookup
+    /// has not succeeded yet — the chat still appears, just without a title.
+    pub name: Option<String>,
+    pub is_group: bool,
     pub timestamp: DateTime<Utc>,
 }
 
@@ -173,7 +191,17 @@ impl MessageHistory {
                  );
                  CREATE INDEX IF NOT EXISTS messages_by_phone ON messages (phone, at_ms);
                  CREATE INDEX IF NOT EXISTS messages_by_chat ON messages (chat_id, at_ms);
-                 CREATE INDEX IF NOT EXISTS messages_by_time ON messages (at_ms);",
+                 CREATE INDEX IF NOT EXISTS messages_by_time ON messages (at_ms);
+                 CREATE TABLE IF NOT EXISTS chats (
+                     account TEXT NOT NULL,
+                     chat_id TEXT NOT NULL,
+                     phone TEXT,
+                     is_group INTEGER NOT NULL,
+                     name TEXT,
+                     last_at_ms INTEGER NOT NULL,
+                     PRIMARY KEY (account, chat_id)
+                 );
+                 CREATE INDEX IF NOT EXISTS chats_by_time ON chats (last_at_ms);",
             )
             .map_err(storage_error)?;
         Ok(Self {
@@ -181,8 +209,10 @@ impl MessageHistory {
         })
     }
 
-    /// Stores a message. Ids already stored, and anything older than the
-    /// retention window (history sync, clock skew), are ignored.
+    /// Stores a message and refreshes the conversation row. Ids already stored,
+    /// and anything older than the retention window (history sync, clock skew),
+    /// are ignored. A new `chat_name` fills a blank title; it never overwrites
+    /// a title already kept for that chat.
     pub async fn record(&self, message: NewMessage, now: DateTime<Utc>) -> Result<(), AppError> {
         if message.message_id.trim().is_empty() || message.at < now - RETENTION {
             return Ok(());
@@ -205,7 +235,95 @@ impl MessageHistory {
                     message.at.timestamp_millis(),
                 ],
             )?;
+            upsert_chat(connection, &message)?;
             Ok(())
+        })
+        .await
+    }
+
+    /// Title already stored for this conversation, if any. Used to skip a
+    /// WhatsApp group-metadata round trip when the subject is known.
+    pub async fn known_chat_name(
+        &self,
+        account: Account,
+        chat_id: &str,
+    ) -> Result<Option<String>, AppError> {
+        let chat_id = chat_id.to_owned();
+        self.blocking(move |connection| {
+            connection
+                .query_row(
+                    "SELECT name FROM chats WHERE account = ?1 AND chat_id = ?2",
+                    params![account.as_str(), chat_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .map(|row| row.flatten())
+        })
+        .await
+    }
+
+    /// Conversations with traffic inside the retention window, most recent
+    /// last-message first. `query` is a case- and accent-insensitive substring
+    /// on the stored name; chats with no name only match an empty query.
+    pub async fn recent_chats(
+        &self,
+        account: Option<Account>,
+        query: Option<&str>,
+        limit: usize,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<StoredChat>, AppError> {
+        let limit = limit.clamp(1, MAX_LIMIT);
+        let cutoff = (now - RETENTION).timestamp_millis();
+        let account = account.map(Account::as_str);
+        let query = query.map(str::trim).filter(|value| !value.is_empty());
+        let folded_query = query.map(fold_key);
+        self.blocking(move |connection| {
+            let mut statement = connection.prepare_cached(
+                "SELECT account, chat_id, phone, is_group, name, last_at_ms
+                 FROM chats
+                 WHERE last_at_ms >= ?1 AND (?2 IS NULL OR account = ?2)
+                 ORDER BY last_at_ms DESC, chat_id ASC",
+            )?;
+            let rows = statement.query_map(params![cutoff, account], |row| {
+                let account: String = row.get(0)?;
+                let chat_id: String = row.get(1)?;
+                let phone: Option<String> = row.get(2)?;
+                let is_group: bool = row.get(3)?;
+                let name: Option<String> = row.get(4)?;
+                let last_at_ms: i64 = row.get(5)?;
+                let id = if is_group {
+                    chat_id
+                } else {
+                    phone.unwrap_or(chat_id)
+                };
+                Ok(StoredChat {
+                    account: Account::parse(&account).unwrap_or(Account::Primary),
+                    id,
+                    name,
+                    is_group,
+                    timestamp: Utc
+                        .timestamp_millis_opt(last_at_ms)
+                        .single()
+                        .unwrap_or_default(),
+                })
+            })?;
+            let mut chats = Vec::new();
+            for row in rows {
+                let chat = row?;
+                if let Some(query) = folded_query.as_deref() {
+                    let Some(name) = chat.name.as_deref() else {
+                        continue;
+                    };
+                    if !fold_key(name).contains(query) {
+                        continue;
+                    }
+                }
+                chats.push(chat);
+                if chats.len() >= limit {
+                    break;
+                }
+            }
+            Ok(chats)
         })
         .await
     }
@@ -265,7 +383,11 @@ impl MessageHistory {
     pub async fn prune(&self, now: DateTime<Utc>) -> Result<usize, AppError> {
         let cutoff = (now - RETENTION).timestamp_millis();
         self.blocking(move |connection| {
-            connection.execute("DELETE FROM messages WHERE at_ms < ?1", params![cutoff])
+            let messages =
+                connection.execute("DELETE FROM messages WHERE at_ms < ?1", params![cutoff])?;
+            let chats =
+                connection.execute("DELETE FROM chats WHERE last_at_ms < ?1", params![cutoff])?;
+            Ok(messages + chats)
         })
         .await
     }
@@ -288,6 +410,56 @@ impl MessageHistory {
 fn storage_error(error: rusqlite::Error) -> AppError {
     tracing::error!(error = %error, "Message history query failed");
     AppError::StorageFailed
+}
+
+fn upsert_chat(connection: &Connection, message: &NewMessage) -> rusqlite::Result<()> {
+    connection.execute(
+        "INSERT INTO chats (account, chat_id, phone, is_group, name, last_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(account, chat_id) DO UPDATE SET
+             phone = COALESCE(excluded.phone, chats.phone),
+             name = COALESCE(excluded.name, chats.name),
+             last_at_ms = CASE
+                 WHEN excluded.last_at_ms > chats.last_at_ms THEN excluded.last_at_ms
+                 ELSE chats.last_at_ms
+             END",
+        params![
+            message.account.as_str(),
+            message.chat_id,
+            message.phone,
+            message.is_group,
+            message.chat_name,
+            message.at.timestamp_millis(),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Lowercase Latin letters with common Portuguese diacritics folded away, so
+/// a query like "branco" matches "Branco" and "São" matches "sao".
+fn fold_key(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| match character {
+            'Á' | 'À' | 'Â' | 'Ã' | 'Ä' | 'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
+            'É' | 'È' | 'Ê' | 'Ë' | 'é' | 'è' | 'ê' | 'ë' => 'e',
+            'Í' | 'Ì' | 'Î' | 'Ï' | 'í' | 'ì' | 'î' | 'ï' => 'i',
+            'Ó' | 'Ò' | 'Ô' | 'Õ' | 'Ö' | 'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+            'Ú' | 'Ù' | 'Û' | 'Ü' | 'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'Ç' | 'ç' => 'c',
+            'Ñ' | 'ñ' => 'n',
+            other => other.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+fn non_empty_name(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_owned())
+    }
 }
 
 pub async fn run_prune_loop(history: Arc<MessageHistory>) {
@@ -397,9 +569,8 @@ pub async fn record_seen(history: &MessageHistory, account: Account, ctx: &Messa
     let phone = counterpart_phone(ctx)
         .await
         .and_then(|phone| normalize_phone(&phone).ok());
-    let sender_name = Some(ctx.info.push_name.trim())
-        .filter(|name| !name.is_empty())
-        .map(ToOwned::to_owned);
+    let sender_name = non_empty_name(&ctx.info.push_name);
+    let chat_name = resolve_chat_name(history, account, ctx).await;
     let message = NewMessage {
         account,
         message_id: ctx.info.id.clone(),
@@ -408,12 +579,48 @@ pub async fn record_seen(history: &MessageHistory, account: Account, ctx: &Messa
         is_group: source.is_group,
         from_me: source.is_from_me,
         sender_name,
+        chat_name,
         kind,
         text,
         at: ctx.info.timestamp,
     };
     if let Err(error) = history.record(message, Utc::now()).await {
         warn!(error = %error, "Message was not stored in history");
+    }
+}
+
+/// Contact push name for direct chats; group subject from WhatsApp when the
+/// chats table does not already have one. Lookup failures leave the name blank
+/// rather than blocking history storage.
+async fn resolve_chat_name(
+    history: &MessageHistory,
+    account: Account,
+    ctx: &MessageContext,
+) -> Option<String> {
+    let source = &ctx.info.source;
+    if source.is_group {
+        let chat_id = source.chat.to_string();
+        match history.known_chat_name(account, &chat_id).await {
+            Ok(Some(name)) if !name.trim().is_empty() => return Some(name),
+            Ok(_) => {}
+            Err(error) => warn!(error = %error, "Could not read stored group title"),
+        }
+        return match ctx.client.groups().get_metadata(&source.chat).await {
+            Ok(metadata) => non_empty_name(&metadata.subject),
+            Err(error) => {
+                warn!(
+                    chat_id = %chat_id,
+                    error = %error,
+                    "Group subject was not available for history"
+                );
+                None
+            }
+        };
+    }
+    if source.is_from_me {
+        None
+    } else {
+        non_empty_name(&ctx.info.push_name)
     }
 }
 
@@ -431,6 +638,23 @@ mod tests {
             is_group: false,
             from_me: false,
             sender_name: Some("Ana".to_owned()),
+            chat_name: Some("Ana".to_owned()),
+            kind: "text",
+            text: format!("texto {id}"),
+            at,
+        }
+    }
+
+    fn group_message(id: &str, chat_id: &str, name: Option<&str>, at: DateTime<Utc>) -> NewMessage {
+        NewMessage {
+            account: Account::Primary,
+            message_id: id.to_owned(),
+            chat_id: chat_id.to_owned(),
+            phone: Some("555199999999".to_owned()),
+            is_group: true,
+            from_me: false,
+            sender_name: Some("João".to_owned()),
+            chat_name: name.map(ToOwned::to_owned),
             kind: "text",
             text: format!("texto {id}"),
             at,
@@ -483,7 +707,8 @@ mod tests {
             .await
             .unwrap();
         let later = now() + Duration::hours(2);
-        assert_eq!(history.prune(later).await.unwrap(), 1);
+        // One message row plus its chats row.
+        assert_eq!(history.prune(later).await.unwrap(), 2);
         let messages = history
             .recent(ChatFilter::Phone("555199999999".into()), None, 10, later)
             .await
@@ -595,5 +820,150 @@ mod tests {
             Some(("text", "oi".to_owned()))
         );
         assert_eq!(describe(&wa::Message::default()), None);
+    }
+
+    #[tokio::test]
+    async fn recent_chats_orders_by_last_message_and_formats_ids() {
+        let history = MessageHistory::in_memory();
+        history
+            .record(
+                message("DM1", "555188888888", now() - Duration::minutes(10)),
+                now(),
+            )
+            .await
+            .unwrap();
+        history
+            .record(
+                group_message(
+                    "G1",
+                    "120363021033254949@g.us",
+                    Some("Preto no Branco"),
+                    now() - Duration::minutes(5),
+                ),
+                now(),
+            )
+            .await
+            .unwrap();
+        history
+            .record(
+                message("DM2", "555177777777", now() - Duration::minutes(1)),
+                now(),
+            )
+            .await
+            .unwrap();
+
+        let chats = history.recent_chats(None, None, 10, now()).await.unwrap();
+        let ids: Vec<_> = chats.iter().map(|chat| chat.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["555177777777", "120363021033254949@g.us", "555188888888",]
+        );
+        assert!(!chats[0].is_group);
+        assert!(chats[1].is_group);
+        assert_eq!(chats[1].name.as_deref(), Some("Preto no Branco"));
+    }
+
+    #[tokio::test]
+    async fn recent_chats_filters_by_account_and_query() {
+        let history = MessageHistory::in_memory();
+        history
+            .record(
+                group_message(
+                    "G1",
+                    "120363021033254949@g.us",
+                    Some("Preto no Branco"),
+                    now(),
+                ),
+                now(),
+            )
+            .await
+            .unwrap();
+        let mut personal = message("P1", "555166666666", now());
+        personal.account = Account::Personal;
+        personal.chat_name = Some("Carlos".to_owned());
+        history.record(personal, now()).await.unwrap();
+        history
+            .record(
+                group_message(
+                    "G2",
+                    "120363099999999999@g.us",
+                    Some("Equipe Fiscal"),
+                    now() - Duration::minutes(1),
+                ),
+                now(),
+            )
+            .await
+            .unwrap();
+
+        let primary = history
+            .recent_chats(Some(Account::Primary), Some("BRANCO"), 10, now())
+            .await
+            .unwrap();
+        assert_eq!(primary.len(), 1);
+        assert_eq!(primary[0].id, "120363021033254949@g.us");
+        assert_eq!(primary[0].account, Account::Primary);
+
+        let accent = history
+            .recent_chats(None, Some("sao"), 10, now())
+            .await
+            .unwrap();
+        assert!(accent.is_empty());
+        history
+            .record(
+                group_message("G3", "120363011111111111@g.us", Some("São Paulo"), now()),
+                now(),
+            )
+            .await
+            .unwrap();
+        let accent = history
+            .recent_chats(None, Some("sao"), 10, now())
+            .await
+            .unwrap();
+        assert_eq!(accent.len(), 1);
+        assert_eq!(accent[0].name.as_deref(), Some("São Paulo"));
+
+        let personal = history
+            .recent_chats(Some(Account::Personal), None, 10, now())
+            .await
+            .unwrap();
+        assert_eq!(personal.len(), 1);
+        assert_eq!(personal[0].id, "555166666666");
+    }
+
+    #[tokio::test]
+    async fn chat_name_is_kept_once_known() {
+        let history = MessageHistory::in_memory();
+        let chat_id = "120363021033254949@g.us";
+        history
+            .record(
+                group_message("G1", chat_id, Some("Preto no Branco"), now()),
+                now(),
+            )
+            .await
+            .unwrap();
+        history
+            .record(group_message("G2", chat_id, None, now()), now())
+            .await
+            .unwrap();
+        assert_eq!(
+            history
+                .known_chat_name(Account::Primary, chat_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Preto no Branco")
+        );
+        let chats = history
+            .recent_chats(None, Some("preto"), 10, now())
+            .await
+            .unwrap();
+        assert_eq!(chats.len(), 1);
+    }
+
+    #[test]
+    fn fold_key_is_case_and_accent_insensitive() {
+        assert!(fold_key("Preto no Branco").contains(&fold_key("branco")));
+        assert!(fold_key("São Paulo").contains(&fold_key("sao")));
+        assert!(!fold_key("Equipe Fiscal").contains(&fold_key("vendas")));
     }
 }

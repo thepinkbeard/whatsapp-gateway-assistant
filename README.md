@@ -231,6 +231,45 @@ mensagens de uma conversa, da mais antiga para a mais nova:
 enviou), sem o 9 depois do DDD em celular brasileiro. `from_me` true é a
 própria conta. `sender_name` vem `null` no que esta API enviou.
 
+`GET /messages/chats?account=&query=&limit=` — protegido; lista conversas
+(diretas e grupos) com tráfego nas últimas 24 horas, da mais recente para a
+mais antiga. Serve para descobrir o `id` que `GET /messages/recent` e
+`get_recent_messages` aceitam — em especial o `@g.us` de um grupo, que um
+filtro por telefone não encontra.
+
+- `account`: `primary`, `personal` ou `all` (padrão).
+- `query`: substring opcional no nome (case e acento indiferentes). Ex.:
+  `branco` casa com `Preto no Branco`.
+- `limit`: padrão 30, máximo 200.
+
+```json
+{
+  "chats": [
+    {
+      "account": "primary",
+      "id": "120363021033254949@g.us",
+      "name": "Preto no Branco",
+      "is_group": true,
+      "timestamp": "2026-11-28T15:00:00Z"
+    },
+    {
+      "account": "personal",
+      "id": "555188888888",
+      "name": "Carlos",
+      "is_group": false,
+      "timestamp": "2026-11-28T14:30:00Z"
+    }
+  ]
+}
+```
+
+`id` é o telefone normalizado na conversa direta, ou o `chat_id` `@g.us` no
+grupo. `name` é o assunto do grupo ou o push name do contato quando o gateway
+já viu um; fica `null` se só houve envio de saída ou se a busca do assunto do
+grupo ainda não teve sucesso. Só entra conversa com mensagem na janela de 24
+horas — um grupo silencioso não aparece. Na sessão pessoal, grupos nunca entram
+no histórico.
+
 ## Sessão pessoal
 
 Com `PERSONAL_WHATSAPP_DATABASE_PATH`, o processo abre uma segunda sessão, só de leitura, em outro SQLite. O QR e o status dela ficam em `GET /whatsapp/personal/qr` e `GET /whatsapp/personal/status`. Os endpoints atuais continuam na sessão da Preto no Branco, e `POST /message` não coloca ninguém em espera.
@@ -284,7 +323,7 @@ Isso envia pela sessão principal e segura o telefone por `PERSONAL_ASSISTANT_TT
 
 A resposta é `{ "closed": true }` quando havia espera.
 
-Com `MCP_TOKEN`, as ações do assistente existem em `POST /mcp` (`Authorization: Bearer <MCP_TOKEN>`), com os nomes `send_assistant_message`, `send_image`, `escalate_to_oncall` e `close_assistant_chat`. `send_image` usa a mesma allowlist `MEDIA_ALLOWED_HOSTS` que `POST /message/image`. `get_recent_messages` lê o [histórico das últimas 24 horas](#histórico-das-últimas-24-horas) com os mesmos parâmetros de `GET /messages/recent`. O host precisa estar em `MCP_ALLOWED_HOSTS`. Sem a sessão pessoal, o MCP não sobe. O prompt para o Grok está em [`docs/assistente-pessoal.md`](docs/assistente-pessoal.md).
+Com `MCP_TOKEN`, as ações do assistente existem em `POST /mcp` (`Authorization: Bearer <MCP_TOKEN>`), com os nomes `send_assistant_message`, `send_image`, `escalate_to_oncall` e `close_assistant_chat`. `send_image` usa a mesma allowlist `MEDIA_ALLOWED_HOSTS` que `POST /message/image`. `list_recent_chats` lista conversas das últimas 24 horas (mesmos parâmetros de `GET /messages/chats`) — use `query` com o nome do grupo (ex.: `Preto no Branco`) e passe o `id` retornado em `get_recent_messages`. `get_recent_messages` lê o [histórico das últimas 24 horas](#histórico-das-últimas-24-horas) com os mesmos parâmetros de `GET /messages/recent`. O host precisa estar em `MCP_ALLOWED_HOSTS`. Sem a sessão pessoal, o MCP não sobe. O prompt para o Grok está em [`docs/assistente-pessoal.md`](docs/assistente-pessoal.md).
 
 Exemplos prontos para a CLI do HTTPie estão em [`httpie/`](httpie/README.md).
 

@@ -81,6 +81,19 @@ struct RecentParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct RecentChatsParams {
+    /// primary (WhatsApp da Preto no Branco), personal (WhatsApp particular) ou all. Vazio: all.
+    #[serde(default)]
+    account: Option<String>,
+    /// Filtro opcional pelo nome da conversa (case e acento indiferentes). Ex.: "Preto no Branco".
+    #[serde(default)]
+    query: Option<String>,
+    /// Quantas conversas trazer, das mais recentes. Padrão 30, máximo 200.
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct SendImageParams {
     /// Telefone com DDI. Só os dígitos importam.
     to: String,
@@ -97,7 +110,27 @@ struct SendImageParams {
 #[tool_router]
 impl GatewayMcp {
     #[tool(
-        description = "Lê as últimas mensagens de uma conversa, das últimas 24 horas, da mais antiga para a mais nova. Traz os dois lados: from_me true é a própria conta (o Leonardo no particular, a Preto no Branco na primary, inclusive o que você enviou). account diz de qual WhatsApp veio cada mensagem. Mídia sem legenda aparece como [áudio], [imagem] etc. Use antes de responder para ter o contexto inteiro, não só a última mensagem."
+        description = "Lista conversas (diretas e grupos) com tráfego nas últimas 24 horas, da mais recente para a mais antiga. Use quando precisar descobrir o id de um grupo (termina em @g.us) ou o telefone de um contato pelo nome. query filtra o nome (case e acento indiferentes). Cada item traz id para passar em get_recent_messages: telefone na conversa direta, chat_id @g.us no grupo. name pode ser null se o gateway ainda não viu o assunto do grupo ou o push name do contato. Só aparece quem teve mensagem na janela de 24 horas."
+    )]
+    async fn list_recent_chats(
+        &self,
+        Parameters(params): Parameters<RecentChatsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        match history::perform_recent_chats(
+            &self.state,
+            params.account.as_deref(),
+            params.query.as_deref(),
+            params.limit,
+        )
+        .await
+        {
+            Ok(chats) => json_ok(&json!({ "chats": chats })),
+            Err(error) => tool_error(error.to_string()),
+        }
+    }
+
+    #[tool(
+        description = "Lê as últimas mensagens de uma conversa, das últimas 24 horas, da mais antiga para a mais nova. chat é o telefone com DDI (conversa direta) ou o chat_id de um grupo (@g.us). Para descobrir o id de um grupo pelo nome, chame list_recent_chats antes (ex.: query \"Preto no Branco\"). Traz os dois lados: from_me true é a própria conta (o Leonardo no particular, a Preto no Branco na primary, inclusive o que você enviou). account diz de qual WhatsApp veio cada mensagem. Mídia sem legenda aparece como [áudio], [imagem] etc. Use antes de responder para ter o contexto inteiro, não só a última mensagem."
     )]
     async fn get_recent_messages(
         &self,
@@ -193,7 +226,7 @@ impl GatewayMcp {
 #[tool_handler(
     name = "whatsapp-gateway",
     version = "0.1.0",
-    instructions = "Você também é o assistente pessoal do Leonardo no WhatsApp particular dele. Isso é separado do plantão da Preto no Branco. O WhatsApp pessoal é somente leitura: você nunca envia mensagem por ele. O evento personal_unanswered já esperou o silêncio (silence_minutes, em geral 15). Não espere de novo. messages é a conversa das últimas 24 horas, da mais antiga para a mais nova. from_me true é o Leonardo. Fale com a pessoa só pelo WhatsApp da Preto no Branco, usando send_assistant_message, escalate_to_oncall e close_assistant_chat. Não use send_whatsapp nem trigger_alarm do plantão neste fluxo. Chame a pessoa se ela está esperando uma resposta dele e a última mensagem dela continua sem resposta. Aviso de cliente também espera retorno: relato de problema, falha, instabilidade, ou texto dizendo que vão encaminhar algo para ele. Não precisa ter pergunta. Não chame quando a conversa já encerrou, quando for propaganda, código ou automação, ou quando ele já tiver respondido. Se for chamar, use send_assistant_message uma vez, de forma educada e natural. Transmita que você é o assistente pessoal do Leonardo, que ele ainda não respondeu, e pergunte se a pessoa precisa falar com ele. Se houver agenda, diga apenas que ele está ocupado ou indisponível. É proibido informar em qual reunião ele está, com quem, horários, como está o dia, ou se existe compromisso com alguém. No evento assistant_reply, se ela quer falar com ele, chame escalate_to_oncall com o pedido nas palavras dela e não avise você mesmo que o suporte foi acionado. Se ela não precisa, responda com send_assistant_message e depois close_assistant_chat. Se ficar ambíguo, pergunte uma vez. Não inicie esse fluxo com quem já está na whitelist do plantão. Não invente prazo, não prometa que ele vai atender, não repasse o conteúdo do WhatsApp particular e não escreva ao próprio Leonardo por esse fluxo. No assistant_reply, se responder com send_assistant_message, passe o message_id dessa mensagem em reply_to para citar a mensagem dela. No personal_unanswered não há mensagem da Preto no Branco para citar, então não mande reply_to. Antes de decidir ou responder, chame get_recent_messages com o telefone da pessoa para ler a conversa das últimas 24 horas nos dois WhatsApps, inclusive o que você já mandou pela Preto no Branco. Use isso só como contexto: não repasse o conteúdo do particular."
+    instructions = "Você também é o assistente pessoal do Leonardo no WhatsApp particular dele. Isso é separado do plantão da Preto no Branco. O WhatsApp pessoal é somente leitura: você nunca envia mensagem por ele. O evento personal_unanswered já esperou o silêncio (silence_minutes, em geral 15). Não espere de novo. messages é a conversa das últimas 24 horas, da mais antiga para a mais nova. from_me true é o Leonardo. Fale com a pessoa só pelo WhatsApp da Preto no Branco, usando send_assistant_message, escalate_to_oncall e close_assistant_chat. Não use send_whatsapp nem trigger_alarm do plantão neste fluxo. Chame a pessoa se ela está esperando uma resposta dele e a última mensagem dela continua sem resposta. Aviso de cliente também espera retorno: relato de problema, falha, instabilidade, ou texto dizendo que vão encaminhar algo para ele. Não precisa ter pergunta. Não chame quando a conversa já encerrou, quando for propaganda, código ou automação, ou quando ele já tiver respondido. Se for chamar, use send_assistant_message uma vez, de forma educada e natural. Transmita que você é o assistente pessoal do Leonardo, que ele ainda não respondeu, e pergunte se a pessoa precisa falar com ele. Se houver agenda, diga apenas que ele está ocupado ou indisponível. É proibido informar em qual reunião ele está, com quem, horários, como está o dia, ou se existe compromisso com alguém. No evento assistant_reply, se ela quer falar com ele, chame escalate_to_oncall com o pedido nas palavras dela e não avise você mesmo que o suporte foi acionado. Se ela não precisa, responda com send_assistant_message e depois close_assistant_chat. Se ficar ambíguo, pergunte uma vez. Não inicie esse fluxo com quem já está na whitelist do plantão. Não invente prazo, não prometa que ele vai atender, não repasse o conteúdo do WhatsApp particular e não escreva ao próprio Leonardo por esse fluxo. No assistant_reply, se responder com send_assistant_message, passe o message_id dessa mensagem em reply_to para citar a mensagem dela. No personal_unanswered não há mensagem da Preto no Branco para citar, então não mande reply_to. Antes de decidir ou responder, chame get_recent_messages com o telefone da pessoa para ler a conversa das últimas 24 horas nos dois WhatsApps, inclusive o que você já mandou pela Preto no Branco. Para achar o id de um grupo pelo nome (ex.: Preto no Branco), chame list_recent_chats com query e use o id retornado em get_recent_messages. Use isso só como contexto: não repasse o conteúdo do particular."
 )]
 impl rmcp::ServerHandler for GatewayMcp {}
 
