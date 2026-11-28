@@ -26,7 +26,7 @@ pub const DEFAULT_LIMIT: usize = 30;
 pub const MAX_LIMIT: usize = 200;
 const PRUNE_EVERY: StdDuration = StdDuration::from_secs(10 * 60);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Account {
     /// The Preto no Branco session, which sends and receives.
@@ -69,7 +69,9 @@ pub struct NewMessage {
     pub account: Account,
     pub message_id: String,
     pub chat_id: String,
-    /// Direct chat: the other person's phone. Group: the sender's phone.
+    /// Direct chat: the other person's phone when known. For outbound (`from_me`)
+    /// DMs on `@lid` chats this may be `None` until a LID↔PN mapping resolves —
+    /// never the account owner's number. Group: the sender's phone.
     pub phone: Option<String>,
     pub is_group: bool,
     pub from_me: bool,
@@ -100,18 +102,26 @@ pub struct StoredMessage {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct StoredChat {
     pub account: Account,
-    /// Direct chat: normalized phone (same form `get_recent_messages` accepts).
+    /// Direct chat: normalized peer phone when known (same form
+    /// `get_recent_messages` accepts). An `@lid` DM whose peer phone could not
+    /// be derived from inbound traffic is identified by its `@lid` chat id.
     /// Group: the `@g.us` chat id.
     pub id: String,
     /// Group subject or contact push name when the gateway has seen one.
     /// `null` when only outbound traffic was stored, or a group subject lookup
     /// has not succeeded yet — the chat still appears, just without a title.
+    /// For DMs, a fallback title never comes from a `from_me` sender name.
     pub name: Option<String>,
     pub is_group: bool,
     pub timestamp: DateTime<Utc>,
 }
 
-/// A conversation to read: a direct chat by phone, or any chat by its JID.
+/// A conversation to read: a direct chat by peer phone, or any chat by its JID.
+///
+/// [`ChatFilter::Phone`] matches PN-addressed DM rows with that stored phone,
+/// and every row of `@lid` DM chats whose effective peer phone (latest inbound
+/// non-empty phone) equals it — including outbound rows in that chat.
+/// Unresolved `@lid` chats are only reachable via [`ChatFilter::ChatId`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChatFilter {
     Phone(String),
@@ -291,9 +301,11 @@ impl MessageHistory {
 
     /// Conversations that have at least one message inside the retention
     /// window, most recent last-message first. Titles come from the `chats`
-    /// table when one was stored, otherwise from the latest non-empty sender
-    /// name on a direct chat. `query` is a case- and accent-insensitive substring
-    /// on that name; chats with no name only match an empty query.
+    /// table when one was stored, otherwise from the latest non-empty inbound
+    /// (`from_me = 0`) sender name on a direct chat. `query` is a case- and
+    /// accent-insensitive substring on that name; chats with no name only match
+    /// an empty query. LID and PN rows that resolve to the same peer phone are
+    /// merged before `limit` is applied.
     pub async fn recent_chats(
         &self,
         account: Option<Account>,
@@ -310,20 +322,35 @@ impl MessageHistory {
             // `chats` can lag behind `messages` (the table was added later, and
             // a row is only upserted when a new message is stored). The source
             // of truth for "had traffic in the window" is therefore `messages`.
+            //
+            // For `@lid` DMs the peer phone is taken only from inbound rows:
+            // historic `from_me` rows often stored the account owner's number.
             let mut statement = connection.prepare_cached(
                 "SELECT m.account,
                         m.chat_id,
-                        COALESCE(
-                            m.phone,
-                            (SELECT m2.phone
-                             FROM messages m2
-                             WHERE m2.account = m.account
-                               AND m2.chat_id = m.chat_id
-                               AND m2.phone IS NOT NULL
-                               AND m2.phone != ''
-                             ORDER BY m2.at_ms DESC, m2.rowid DESC
-                             LIMIT 1)
-                        ) AS phone,
+                        CASE
+                            WHEN m.is_group = 0 AND m.chat_id LIKE '%@lid' THEN
+                                (SELECT m2.phone
+                                 FROM messages m2
+                                 WHERE m2.account = m.account
+                                   AND m2.chat_id = m.chat_id
+                                   AND m2.from_me = 0
+                                   AND m2.phone IS NOT NULL
+                                   AND m2.phone != ''
+                                 ORDER BY m2.at_ms DESC, m2.rowid DESC
+                                 LIMIT 1)
+                            ELSE COALESCE(
+                                m.phone,
+                                (SELECT m2.phone
+                                 FROM messages m2
+                                 WHERE m2.account = m.account
+                                   AND m2.chat_id = m.chat_id
+                                   AND m2.phone IS NOT NULL
+                                   AND m2.phone != ''
+                                 ORDER BY m2.at_ms DESC, m2.rowid DESC
+                                 LIMIT 1)
+                            )
+                        END AS phone,
                         m.is_group,
                         COALESCE(
                             c.name,
@@ -332,6 +359,7 @@ impl MessageHistory {
                                  FROM messages m3
                                  WHERE m3.account = m.account
                                    AND m3.chat_id = m.chat_id
+                                   AND m3.from_me = 0
                                    AND m3.sender_name IS NOT NULL
                                    AND trim(m3.sender_name) != ''
                                  ORDER BY m3.at_ms DESC, m3.rowid DESC
@@ -379,7 +407,11 @@ impl MessageHistory {
             })?;
             let mut chats = Vec::new();
             for row in rows {
-                let chat = row?;
+                chats.push(row?);
+            }
+            let chats = dedupe_recent_chats(chats);
+            let mut filtered = Vec::new();
+            for chat in chats {
                 if let Some(query) = folded_query.as_deref() {
                     let Some(name) = chat.name.as_deref() else {
                         continue;
@@ -388,18 +420,20 @@ impl MessageHistory {
                         continue;
                     }
                 }
-                chats.push(chat);
-                if chats.len() >= limit {
+                filtered.push(chat);
+                if filtered.len() >= limit {
                     break;
                 }
             }
-            Ok(chats)
+            Ok(filtered)
         })
         .await
     }
 
     /// The last `limit` messages of one conversation inside the retention
-    /// window, oldest first. A phone lookup only reads direct chats.
+    /// window, oldest first. A phone lookup only reads direct chats; for `@lid`
+    /// DMs it uses the conversation's effective peer phone (latest inbound
+    /// non-empty phone), not the per-row stored value.
     pub async fn recent(
         &self,
         chat: ChatFilter,
@@ -412,11 +446,44 @@ impl MessageHistory {
         let account = account.map(Account::as_str);
         self.blocking(move |connection| {
             let (filter, key) = match &chat {
-                ChatFilter::Phone(phone) => ("phone = ?1 AND is_group = 0", phone.as_str()),
+                ChatFilter::Phone(phone) => (
+                    "(
+                        (chat_id NOT LIKE '%@lid' AND phone = ?1)
+                        OR (
+                            chat_id LIKE '%@lid'
+                            AND (
+                                SELECT m2.phone
+                                FROM messages m2
+                                WHERE m2.account = messages.account
+                                  AND m2.chat_id = messages.chat_id
+                                  AND m2.from_me = 0
+                                  AND m2.phone IS NOT NULL
+                                  AND m2.phone != ''
+                                ORDER BY m2.at_ms DESC, m2.rowid DESC
+                                LIMIT 1
+                            ) = ?1
+                        )
+                     ) AND is_group = 0",
+                    phone.as_str(),
+                ),
                 ChatFilter::ChatId(chat_id) => ("chat_id = ?1", chat_id.as_str()),
             };
             let sql = format!(
-                "SELECT account, message_id, chat_id, phone, is_group, from_me, sender_name, kind, text, at_ms
+                "SELECT account, message_id, chat_id,
+                        CASE
+                            WHEN is_group = 0 AND chat_id LIKE '%@lid' THEN
+                                (SELECT m2.phone
+                                 FROM messages m2
+                                 WHERE m2.account = messages.account
+                                   AND m2.chat_id = messages.chat_id
+                                   AND m2.from_me = 0
+                                   AND m2.phone IS NOT NULL
+                                   AND m2.phone != ''
+                                 ORDER BY m2.at_ms DESC, m2.rowid DESC
+                                 LIMIT 1)
+                            ELSE phone
+                        END AS phone,
+                        is_group, from_me, sender_name, kind, text, at_ms
                  FROM messages
                  WHERE {filter} AND at_ms >= ?2 AND (?3 IS NULL OR account = ?3)
                  ORDER BY at_ms DESC, rowid DESC
@@ -436,10 +503,7 @@ impl MessageHistory {
                     sender_name: row.get(6)?,
                     kind: row.get(7)?,
                     text: row.get(8)?,
-                    timestamp: Utc
-                        .timestamp_millis_opt(at_ms)
-                        .single()
-                        .unwrap_or_default(),
+                    timestamp: Utc.timestamp_millis_opt(at_ms).single().unwrap_or_default(),
                 })
             })?;
             let mut messages = rows.collect::<Result<Vec<_>, _>>()?;
@@ -480,6 +544,43 @@ impl MessageHistory {
 fn storage_error(error: rusqlite::Error) -> AppError {
     tracing::error!(error = %error, "Message history query failed");
     AppError::StorageFailed
+}
+
+/// Merges chats that share `(account, id)` after peer-phone resolution (a LID
+/// chat and a PN chat of the same person). Keeps the newest timestamp; if that
+/// row has no name, borrows the other's.
+fn dedupe_recent_chats(chats: Vec<StoredChat>) -> Vec<StoredChat> {
+    use std::collections::HashMap;
+
+    let mut best: HashMap<(Account, String), StoredChat> = HashMap::new();
+    for chat in chats {
+        let key = (chat.account, chat.id.clone());
+        match best.get_mut(&key) {
+            Some(existing) => {
+                if chat.timestamp > existing.timestamp {
+                    let previous_name = existing.name.take();
+                    let mut newer = chat;
+                    if newer.name.is_none() {
+                        newer.name = previous_name;
+                    }
+                    *existing = newer;
+                } else if existing.name.is_none() {
+                    existing.name = chat.name;
+                }
+            }
+            None => {
+                best.insert(key, chat);
+            }
+        }
+    }
+    let mut chats: Vec<_> = best.into_values().collect();
+    chats.sort_by(|left, right| {
+        right
+            .timestamp
+            .cmp(&left.timestamp)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    chats
 }
 
 fn upsert_chat(connection: &Connection, message: &NewMessage) -> rusqlite::Result<()> {
@@ -608,18 +709,53 @@ pub fn is_conversation(chat: &Jid) -> bool {
         && !chat.is_psa()
 }
 
+/// Phone of the DM peer from chat/recipient JIDs alone (no LID cache).
+/// `None` means only a LID is present — callers must try `get_lid_pn_entry`
+/// and must not fall back to the sender (the account owner).
+fn peer_phone_from_outbound_jids(
+    chat: &Jid,
+    recipient: Option<&Jid>,
+    recipient_alt: Option<&Jid>,
+) -> Option<String> {
+    phone_from_jids(chat, recipient_alt)
+        .or_else(|| recipient.and_then(|recipient| phone_from_jids(recipient, recipient_alt)))
+}
+
+async fn phone_from_lid_mapping(ctx: &MessageContext, jid: &Jid) -> Option<String> {
+    match ctx.client.get_lid_pn_entry(jid).await {
+        Ok(Some(entry)) => Some(entry.phone_number.to_string()),
+        Ok(None) => None,
+        Err(error) => {
+            warn!(error = %error, "Failed to resolve peer phone from LID mapping");
+            None
+        }
+    }
+}
+
 /// The phone of the other person in a direct chat, or of the sender in a group.
+///
+/// For outbound DMs the sender is the account owner, so this never falls through
+/// to the sender branch: it tries chat/recipient JIDs, then the LID↔PN mapping,
+/// and returns `None` if the peer stays unresolved.
 pub async fn counterpart_phone(ctx: &MessageContext) -> Option<String> {
     let source = &ctx.info.source;
     if source.is_from_me && !source.is_group {
-        if let Some(phone) = phone_from_jids(&source.chat, source.recipient_alt.as_ref()) {
+        if let Some(phone) = peer_phone_from_outbound_jids(
+            &source.chat,
+            source.recipient.as_ref(),
+            source.recipient_alt.as_ref(),
+        ) {
+            return Some(phone);
+        }
+        if let Some(phone) = phone_from_lid_mapping(ctx, &source.chat).await {
             return Some(phone);
         }
         if let Some(recipient) = source.recipient.as_ref()
-            && let Some(phone) = phone_from_jids(recipient, source.recipient_alt.as_ref())
+            && let Some(phone) = phone_from_lid_mapping(ctx, recipient).await
         {
             return Some(phone);
         }
+        return None;
     }
     if let Some(phone) = phone_from_jids(&source.sender, source.sender_alt.as_ref()) {
         return Some(phone);
@@ -1124,6 +1260,337 @@ mod tests {
             .unwrap();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].message_id, "3A4E71953912D8786DE5");
+    }
+
+    fn lid_dm(
+        id: &str,
+        chat_id: &str,
+        phone: Option<&str>,
+        from_me: bool,
+        sender_name: Option<&str>,
+        at: DateTime<Utc>,
+    ) -> NewMessage {
+        NewMessage {
+            account: Account::Personal,
+            message_id: id.to_owned(),
+            chat_id: chat_id.to_owned(),
+            phone: phone.map(ToOwned::to_owned),
+            is_group: false,
+            from_me,
+            sender_name: sender_name.map(ToOwned::to_owned),
+            chat_name: None,
+            kind: "text",
+            text: format!("texto {id}"),
+            at,
+        }
+    }
+
+    #[tokio::test]
+    async fn lid_from_me_with_owner_phone_uses_inbound_peer_in_recent_chats() {
+        let history = MessageHistory::in_memory();
+        let chat_id = "111111111111111@lid";
+        let owner = "555194645229";
+        let peer = "555188888888";
+        history
+            .record(
+                lid_dm(
+                    "OUT",
+                    chat_id,
+                    Some(owner),
+                    true,
+                    Some("Leonardo"),
+                    now() - Duration::minutes(1),
+                ),
+                now(),
+            )
+            .await
+            .unwrap();
+        history
+            .record(
+                lid_dm(
+                    "IN",
+                    chat_id,
+                    Some(peer),
+                    false,
+                    Some("Ana"),
+                    now() - Duration::minutes(2),
+                ),
+                now(),
+            )
+            .await
+            .unwrap();
+
+        let chats = history.recent_chats(None, None, 10, now()).await.unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].id, peer);
+        assert_ne!(chats[0].id, owner);
+        assert_eq!(chats[0].name.as_deref(), Some("Ana"));
+    }
+
+    #[tokio::test]
+    async fn distinct_lid_chats_with_same_owner_phone_stay_separate() {
+        let history = MessageHistory::in_memory();
+        let owner = "555194645229";
+        let peers = [
+            ("222222222222222@lid", "555111111111", "A"),
+            ("333333333333333@lid", "555122222222", "B"),
+            ("444444444444444@lid", "555133333333", "C"),
+        ];
+        for (index, (chat_id, peer, name)) in peers.iter().enumerate() {
+            let base = Duration::minutes((index * 3) as i64);
+            history
+                .record(
+                    lid_dm(
+                        &format!("OUT{index}"),
+                        chat_id,
+                        Some(owner),
+                        true,
+                        Some("Leonardo"),
+                        now() - base,
+                    ),
+                    now(),
+                )
+                .await
+                .unwrap();
+            history
+                .record(
+                    lid_dm(
+                        &format!("IN{index}"),
+                        chat_id,
+                        Some(peer),
+                        false,
+                        Some(name),
+                        now() - base - Duration::minutes(1),
+                    ),
+                    now(),
+                )
+                .await
+                .unwrap();
+        }
+
+        let chats = history.recent_chats(None, None, 10, now()).await.unwrap();
+        let mut ids: Vec<_> = chats.iter().map(|chat| chat.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["555111111111", "555122222222", "555133333333"]);
+
+        let owner_msgs = history
+            .recent(ChatFilter::Phone(owner.into()), None, 50, now())
+            .await
+            .unwrap();
+        assert!(owner_msgs.is_empty());
+
+        let peer_msgs = history
+            .recent(ChatFilter::Phone("555122222222".into()), None, 50, now())
+            .await
+            .unwrap();
+        assert_eq!(peer_msgs.len(), 2);
+        assert!(peer_msgs.iter().all(|m| m.chat_id == "333333333333333@lid"));
+        assert!(peer_msgs.iter().any(|m| m.from_me));
+        assert!(
+            peer_msgs
+                .iter()
+                .all(|m| m.phone.as_deref() == Some("555122222222"))
+        );
+    }
+
+    #[tokio::test]
+    async fn unresolved_lid_from_me_only_chat_keeps_lid_id() {
+        let history = MessageHistory::in_memory();
+        let chat_id = "555555555555555@lid";
+        history
+            .record(
+                lid_dm(
+                    "OUT1",
+                    chat_id,
+                    Some("555194645229"),
+                    true,
+                    Some("Leonardo"),
+                    now(),
+                ),
+                now(),
+            )
+            .await
+            .unwrap();
+
+        let chats = history.recent_chats(None, None, 10, now()).await.unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].id, chat_id);
+        assert!(chats[0].name.is_none());
+
+        let messages = history
+            .recent(ChatFilter::ChatId(chat_id.into()), None, 10, now())
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].phone.is_none());
+        assert_eq!(messages[0].chat_id, chat_id);
+    }
+
+    #[tokio::test]
+    async fn dm_chat_name_never_comes_from_from_me_sender_name() {
+        let history = MessageHistory::in_memory();
+        let chat_id = "666666666666666@lid";
+        history
+            .record(
+                lid_dm(
+                    "OUT",
+                    chat_id,
+                    Some("555194645229"),
+                    true,
+                    Some("Leonardo"),
+                    now(),
+                ),
+                now(),
+            )
+            .await
+            .unwrap();
+        history
+            .record(
+                lid_dm(
+                    "IN",
+                    chat_id,
+                    Some("555177777777"),
+                    false,
+                    None,
+                    now() - Duration::minutes(1),
+                ),
+                now(),
+            )
+            .await
+            .unwrap();
+
+        let chats = history.recent_chats(None, None, 10, now()).await.unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].id, "555177777777");
+        assert!(chats[0].name.is_none());
+    }
+
+    #[tokio::test]
+    async fn lid_and_pn_chats_of_same_peer_dedupe_in_recent_chats() {
+        let history = MessageHistory::in_memory();
+        let peer = "555166666666";
+        history
+            .record(
+                lid_dm(
+                    "LID_IN",
+                    "777777777777777@lid",
+                    Some(peer),
+                    false,
+                    Some("Carla"),
+                    now() - Duration::minutes(5),
+                ),
+                now(),
+            )
+            .await
+            .unwrap();
+        let mut pn = message("PN_IN", peer, now() - Duration::minutes(1));
+        pn.account = Account::Personal;
+        pn.sender_name = None;
+        pn.chat_name = None;
+        history.record(pn, now()).await.unwrap();
+
+        let chats = history.recent_chats(None, None, 10, now()).await.unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].id, peer);
+        assert_eq!(chats[0].name.as_deref(), Some("Carla"));
+        assert_eq!(chats[0].timestamp, now() - Duration::minutes(1));
+    }
+
+    #[tokio::test]
+    async fn recent_chats_applies_limit_after_dedupe() {
+        let history = MessageHistory::in_memory();
+        let peer = "555155555555";
+        history
+            .record(
+                lid_dm(
+                    "LID",
+                    "888888888888888@lid",
+                    Some(peer),
+                    false,
+                    Some("Duda"),
+                    now() - Duration::minutes(2),
+                ),
+                now(),
+            )
+            .await
+            .unwrap();
+        let mut pn = message("PN", peer, now() - Duration::minutes(1));
+        pn.account = Account::Personal;
+        history.record(pn, now()).await.unwrap();
+        history
+            .record(
+                lid_dm(
+                    "OTHER",
+                    "999999999999999@lid",
+                    Some("555144444444"),
+                    false,
+                    Some("Eva"),
+                    now(),
+                ),
+                now(),
+            )
+            .await
+            .unwrap();
+
+        let chats = history.recent_chats(None, None, 1, now()).await.unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].id, "555144444444");
+    }
+
+    #[tokio::test]
+    async fn from_me_dm_with_none_phone_does_not_overwrite_chats_phone() {
+        let history = MessageHistory::in_memory();
+        let chat_id = "101010101010101@lid";
+        let peer = "555133333333";
+        history
+            .record(
+                lid_dm(
+                    "IN",
+                    chat_id,
+                    Some(peer),
+                    false,
+                    Some("Ana"),
+                    now() - Duration::minutes(2),
+                ),
+                now(),
+            )
+            .await
+            .unwrap();
+        history
+            .record(
+                lid_dm("OUT", chat_id, None, true, Some("Leonardo"), now()),
+                now(),
+            )
+            .await
+            .unwrap();
+
+        let stored = history
+            .known_chat_name(Account::Personal, chat_id)
+            .await
+            .unwrap();
+        assert!(stored.is_none() || stored.as_deref() != Some("Leonardo"));
+        let chats = history.recent_chats(None, None, 10, now()).await.unwrap();
+        assert_eq!(chats[0].id, peer);
+    }
+
+    #[test]
+    fn peer_phone_from_outbound_jids_never_needs_sender() {
+        let pn = Jid::pn("555188888888");
+        let lid = Jid::lid("140535792717872");
+        assert_eq!(
+            peer_phone_from_outbound_jids(&pn, None, None).as_deref(),
+            Some("555188888888")
+        );
+        assert_eq!(
+            peer_phone_from_outbound_jids(&lid, Some(&pn), None).as_deref(),
+            Some("555188888888")
+        );
+        assert_eq!(
+            peer_phone_from_outbound_jids(&lid, None, Some(&pn)).as_deref(),
+            Some("555188888888")
+        );
+        assert_eq!(peer_phone_from_outbound_jids(&lid, None, None), None);
+        assert_eq!(peer_phone_from_outbound_jids(&lid, Some(&lid), None), None);
     }
 
     #[test]
