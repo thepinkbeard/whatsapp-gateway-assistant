@@ -2,6 +2,7 @@ mod api;
 mod assistant;
 mod config;
 mod error;
+mod history;
 mod mcp;
 mod observer;
 mod whatsapp;
@@ -24,6 +25,7 @@ use tracing_subscriber::EnvFilter;
 use crate::{
     assistant::{AssistantGate, AssistantStore, store_path},
     config::{InboundWebhook, McpSettings, MediaSettings, PersonalSettings},
+    history::{MessageHistory, history_path},
     observer::webhook_http_client,
     whatsapp::{personal::PersonalSession, service::WhatsAppService},
 };
@@ -38,6 +40,7 @@ pub struct AppState {
     personal_settings: Option<PersonalSettings>,
     inbound_webhook: Option<InboundWebhook>,
     media: MediaSettings,
+    history: Arc<MessageHistory>,
 }
 
 #[tokio::main]
@@ -53,6 +56,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let address = (config.host, config.port);
     let http = webhook_http_client()?;
     let personal_settings = config.personal.clone();
+    let history = Arc::new(MessageHistory::open(&history_path(
+        &config.whatsapp_database_path,
+    ))?);
+    let prune = tokio::spawn(history::run_prune_loop(Arc::clone(&history)));
     let mcp_settings = config.mcp.clone();
     let assistant = match &personal_settings {
         Some(settings) => Some(Arc::new(AssistantStore::load(store_path(
@@ -74,6 +81,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &config.whatsapp_database_path,
         config.inbound_webhook.clone(),
         assistant_gate,
+        Arc::clone(&history),
     )
     .await?;
     let personal = match personal_settings.clone() {
@@ -88,6 +96,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 store,
                 settings.history,
                 settings.silence,
+                Arc::clone(&history),
             )
             .await
             {
@@ -136,6 +145,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         personal_settings: personal_settings.clone(),
         inbound_webhook: config.inbound_webhook.clone(),
         media: config.media.clone(),
+        history,
     };
     let protected = protected_router(personal_settings.is_some(), state.api_key.clone());
     let mut app = Router::new()
@@ -154,6 +164,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(task) = silence {
         task.abort();
     }
+    prune.abort();
     whatsapp_handle.shutdown().await;
     if let Some(handle) = personal_handle {
         info!("Shutting down personal WhatsApp client");
@@ -176,6 +187,7 @@ fn protected_router(personal_enabled: bool, api_key: Arc<str>) -> Router<AppStat
         .route("/whatsapp/status", get(api::whatsapp::status))
         .route("/whatsapp/qr", get(api::whatsapp::qr_code))
         .route("/groups", get(api::groups::list_groups))
+        .route("/messages/recent", get(api::history::recent_messages))
         .route(
             "/group-observers",
             put(api::observers::upsert_observer)

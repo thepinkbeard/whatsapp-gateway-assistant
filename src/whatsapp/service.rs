@@ -18,6 +18,7 @@ use whatsapp_rust::waproto::whatsapp::device_props::PlatformType;
 use crate::{
     config::InboundWebhook,
     error::AppError,
+    history::{Account, MessageHistory, NewMessage, record_seen},
     observer::{
         Observer, ObserverStore, SharedObserverStore, dispatch_if_watched, dispatch_inbound,
         matches_group_query, message_text, observer_store_path, parse_group_id,
@@ -34,6 +35,7 @@ pub struct WhatsAppService {
     tracked_messages: TrackedMessages,
     observers: SharedObserverStore,
     cues: ConversationCues,
+    history: Arc<MessageHistory>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -85,6 +87,7 @@ impl WhatsAppService {
         database_path: &Path,
         inbound_webhook: Option<InboundWebhook>,
         assistant: Option<crate::assistant::AssistantGate>,
+        history: Arc<MessageHistory>,
     ) -> whatsapp_rust::anyhow::Result<(Self, BotHandle)> {
         if let Some(parent) = database_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -105,6 +108,7 @@ impl WhatsAppService {
         let webhook_http = webhook_http_client()?;
         let cues = ConversationCues::new();
         let cues_for_messages = cues.clone();
+        let history_for_messages = Arc::clone(&history);
 
         let bot = Bot::builder()
             .with_backend(store)
@@ -194,7 +198,9 @@ impl WhatsAppService {
                 let inbound_webhook = inbound_webhook.clone();
                 let assistant = assistant.clone();
                 let cues = cues_for_messages.clone();
+                let history = Arc::clone(&history_for_messages);
                 async move {
+                    record_seen(&history, Account::Primary, &ctx).await;
                     note_direct_message(&cues, &ctx).await;
                     dispatch_if_watched(&observers, &http, &ctx).await;
                     dispatch_inbound(&http, inbound_webhook.as_ref(), &ctx, assistant.as_ref())
@@ -211,6 +217,7 @@ impl WhatsAppService {
             tracked_messages,
             observers,
             cues,
+            history,
         };
         Ok((service, handle))
     }
@@ -309,8 +316,11 @@ impl WhatsAppService {
         message: String,
         reply_to: Option<String>,
     ) -> Result<String, AppError> {
-        let payload = self.quoted_or_plain(message, reply_to.as_deref()).await;
-        self.send_message(phone, payload).await
+        let payload = self
+            .quoted_or_plain(message.clone(), reply_to.as_deref())
+            .await;
+        self.send_message(phone, payload, Sent::new("text", message))
+            .await
     }
 
     /// Sends a native interactive message whose button copies `copy_code` to
@@ -321,7 +331,8 @@ impl WhatsAppService {
         message: String,
         buttons: Vec<(String, String)>,
     ) -> Result<String, AppError> {
-        self.send_message(phone, quick_reply_message(message, buttons))
+        let sent = Sent::new("buttons", message.clone());
+        self.send_message(phone, quick_reply_message(message, buttons), sent)
             .await
     }
 
@@ -355,7 +366,8 @@ impl WhatsAppService {
         copy_code: String,
     ) -> Result<String, AppError> {
         let message = bold_copy_code(message, &copy_code);
-        self.send_message(phone, copy_code_message(message, copy_code))
+        let sent = Sent::new("code", message.clone());
+        self.send_message(phone, copy_code_message(message, copy_code), sent)
             .await
     }
 
@@ -386,6 +398,10 @@ impl WhatsAppService {
                 AppError::WhatsAppSendFailed
             })?;
         info!(phone = %masked_phone, size, "WhatsApp video uploaded");
+        let sent = Sent::new(
+            "video",
+            caption.clone().unwrap_or_else(|| "[vídeo]".to_owned()),
+        );
         let message = whatsapp_rust::media::video_message(
             upload,
             whatsapp_rust::media::VideoOptions {
@@ -393,10 +409,15 @@ impl WhatsAppService {
                 ..Default::default()
             },
         );
-        self.send_message(phone, message).await
+        self.send_message(phone, message, sent).await
     }
 
-    async fn send_message(&self, phone: String, message: wa::Message) -> Result<String, AppError> {
+    async fn send_message(
+        &self,
+        phone: String,
+        message: wa::Message,
+        sent: Sent,
+    ) -> Result<String, AppError> {
         let masked_phone = mask_phone(&phone);
         self.cues.stop_typing(&self.client, &phone).await;
         if !self.client.is_connected() {
@@ -437,6 +458,7 @@ impl WhatsAppService {
                     phone = %masked_phone,
                     "WhatsApp message submitted to WhatsApp"
                 );
+                self.remember_sent(&result.message_id, &phone, sent).await;
                 Ok(result.message_id)
             }
             Err(error) => {
@@ -448,6 +470,25 @@ impl WhatsAppService {
                     Err(AppError::WhatsAppSendFailed)
                 }
             }
+        }
+    }
+
+    /// Keeps what this process sent, so the bot sees its own side of the chat.
+    async fn remember_sent(&self, message_id: &str, phone: &str, sent: Sent) {
+        let record = NewMessage {
+            account: Account::Primary,
+            message_id: message_id.to_owned(),
+            chat_id: Jid::pn(phone.to_owned()).to_string(),
+            phone: Some(phone.to_owned()),
+            is_group: false,
+            from_me: true,
+            sender_name: None,
+            kind: sent.kind,
+            text: sent.text,
+            at: chrono::Utc::now(),
+        };
+        if let Err(error) = self.history.record(record, chrono::Utc::now()).await {
+            warn!(message_id, error = %error, "Sent message was not stored in history");
         }
     }
 
@@ -466,6 +507,18 @@ impl WhatsAppService {
                 wa::Message::text(message)
             }
         }
+    }
+}
+
+/// What a sent message looks like in the history.
+struct Sent {
+    kind: &'static str,
+    text: String,
+}
+
+impl Sent {
+    fn new(kind: &'static str, text: String) -> Self {
+        Self { kind, text }
     }
 }
 

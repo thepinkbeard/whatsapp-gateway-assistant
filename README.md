@@ -167,6 +167,53 @@ continuam independentes.
 
 Os endpoints protegidos exigem `X-API-Key: <API_KEY>`.
 
+## Histórico das últimas 24 horas
+
+Para o bot ler a conversa inteira, e não só a mensagem que chegou, o processo
+guarda as mensagens das duas sessões em `message_history.db`, ao lado de
+`WHATSAPP_DATABASE_PATH`. Entram:
+
+- na Preto no Branco: conversa direta e grupo, dos dois lados, inclusive o que
+  esta API enviou (texto, botões, código, vídeo);
+- na sessão pessoal: só conversa direta, dos dois lados.
+
+Status, newsletter, reações e edições não entram. Mídia sem legenda vira um
+marcador como `[áudio]`, `[imagem]` ou `[documento: nome.pdf]`. Nada passa de
+24 horas: mensagens mais antigas não são gravadas, a leitura ignora o que
+passou da janela e uma limpeza a cada 10 minutos apaga as linhas vencidas.
+Mensagens de antes de o processo subir não entram.
+
+`GET /messages/recent?chat=&account=&limit=` — protegido; devolve as últimas
+mensagens de uma conversa, da mais antiga para a mais nova:
+
+- `chat`: telefone com DDI (conversa direta) ou o `chat_id` de um grupo
+  (`...@g.us`). Por telefone, só conversa direta aparece.
+- `account`: `primary`, `personal` ou `all` (padrão).
+- `limit`: padrão 30, máximo 200.
+
+```json
+{
+  "messages": [
+    {
+      "account": "primary",
+      "message_id": "3EB0TEST",
+      "chat_id": "5551888888888@s.whatsapp.net",
+      "phone": "555188888888",
+      "is_group": false,
+      "from_me": false,
+      "sender_name": "Carlos",
+      "kind": "text",
+      "text": "preciso de ajuda",
+      "timestamp": "2026-09-02T11:00:00Z"
+    }
+  ]
+}
+```
+
+`phone` é o telefone da outra pessoa na conversa direta (no grupo, de quem
+enviou), sem o 9 depois do DDD em celular brasileiro. `from_me` true é a
+própria conta. `sender_name` vem `null` no que esta API enviou.
+
 ## Sessão pessoal
 
 Com `PERSONAL_WHATSAPP_DATABASE_PATH`, o processo abre uma segunda sessão, só de leitura, em outro SQLite. O QR e o status dela ficam em `GET /whatsapp/personal/qr` e `GET /whatsapp/personal/status`. Os endpoints atuais continuam na sessão da Preto no Branco, e `POST /message` não coloca ninguém em espera.
@@ -220,7 +267,7 @@ Isso envia pela sessão principal e segura o telefone por `PERSONAL_ASSISTANT_TT
 
 A resposta é `{ "closed": true }` quando havia espera.
 
-Com `MCP_TOKEN`, as mesmas três ações existem em `POST /mcp` (`Authorization: Bearer <MCP_TOKEN>`), com os nomes `send_assistant_message`, `escalate_to_oncall` e `close_assistant_chat`. O host precisa estar em `MCP_ALLOWED_HOSTS`. Sem a sessão pessoal, o MCP não sobe. O prompt para o Grok está em [`docs/assistente-pessoal.md`](docs/assistente-pessoal.md).
+Com `MCP_TOKEN`, as mesmas três ações existem em `POST /mcp` (`Authorization: Bearer <MCP_TOKEN>`), com os nomes `send_assistant_message`, `escalate_to_oncall` e `close_assistant_chat`, junto com `get_recent_messages`, que lê o [histórico das últimas 24 horas](#histórico-das-últimas-24-horas) com os mesmos parâmetros de `GET /messages/recent`. O host precisa estar em `MCP_ALLOWED_HOSTS`. Sem a sessão pessoal, o MCP não sobe. O prompt para o Grok está em [`docs/assistente-pessoal.md`](docs/assistente-pessoal.md).
 
 Exemplos prontos para a CLI do HTTPie estão em [`httpie/`](httpie/README.md).
 

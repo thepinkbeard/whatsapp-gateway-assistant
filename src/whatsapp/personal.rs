@@ -15,7 +15,8 @@ use whatsapp_rust::waproto::whatsapp::device_props::PlatformType;
 
 use crate::{
     assistant::{AssistantStore, PersonalMessage, is_personal_dm, to_chrono},
-    observer::{message_text, phone_from_jids, resolve_sender_phone},
+    history::{Account, MessageHistory, counterpart_phone, record_seen},
+    observer::message_text,
 };
 
 /// Read-only personal WhatsApp session. It has no send method.
@@ -30,6 +31,7 @@ impl PersonalSession {
         store: Arc<AssistantStore>,
         history: Duration,
         silence: Duration,
+        messages: Arc<MessageHistory>,
     ) -> whatsapp_rust::anyhow::Result<(Self, BotHandle)> {
         if let Some(parent) = database_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -81,7 +83,11 @@ impl PersonalSession {
             })
             .on_message(move |ctx| {
                 let store = Arc::clone(&store);
+                let messages = Arc::clone(&messages);
                 async move {
+                    if is_personal_dm(ctx.info.source.is_group, &ctx.info.source.chat) {
+                        record_seen(&messages, Account::Personal, &ctx).await;
+                    }
                     record_personal_message(&store, &ctx, history, silence).await;
                 }
             })
@@ -137,24 +143,4 @@ async fn record_personal_message(
     {
         warn!(error = %error, "Personal message was not stored");
     }
-}
-
-async fn counterpart_phone(ctx: &MessageContext) -> Option<String> {
-    let source = &ctx.info.source;
-    if source.is_from_me {
-        if let Some(phone) = phone_from_jids(&source.chat, source.recipient_alt.as_ref()) {
-            return Some(phone);
-        }
-        if let Some(recipient) = source.recipient.as_ref()
-            && let Some(phone) = phone_from_jids(recipient, source.recipient_alt.as_ref())
-        {
-            return Some(phone);
-        }
-    }
-    if let Some(phone) = phone_from_jids(&source.sender, source.sender_alt.as_ref()) {
-        return Some(phone);
-    }
-    resolve_sender_phone(ctx)
-        .await
-        .or_else(|| phone_from_jids(&source.chat, source.sender_alt.as_ref()))
 }
