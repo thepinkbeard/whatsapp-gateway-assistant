@@ -18,6 +18,8 @@ pub enum AppError {
     WhatsAppQueryFailed,
     #[error("group not found")]
     GroupNotFound,
+    #[error("message not found")]
+    MessageNotFound,
     #[error("observer not found")]
     ObserverNotFound,
     #[error("failed to persist observer configuration")]
@@ -59,6 +61,11 @@ impl IntoResponse for AppError {
                 StatusCode::NOT_FOUND,
                 "GROUP_NOT_FOUND",
                 Some("Group is not in this WhatsApp session"),
+            ),
+            Self::MessageNotFound => (
+                StatusCode::NOT_FOUND,
+                "MESSAGE_NOT_FOUND",
+                Some("Message is unknown or its delivery status has expired"),
             ),
             Self::ObserverNotFound => (StatusCode::NOT_FOUND, "OBSERVER_NOT_FOUND", None),
             Self::PersonalDisabled => (StatusCode::NOT_FOUND, "PERSONAL_DISABLED", None),

@@ -94,6 +94,24 @@ Na primeira inicialização, consulte `GET /whatsapp/qr` com `X-API-Key` para ob
   `application/octet-stream` (tratado como JPEG). URLs com token na query são
   baixadas na hora; logs nunca gravam a query string.
 
+  `POST /message/contact` — protegido; envia o cartão de contato de `phone`
+  para `to`. O `waid` do vCard é o número que o WhatsApp conhece (celular
+  brasileiro sem o nono dígito). A resposta traz `message_id`, como em
+  `POST /message`:
+
+  ```json
+  {
+    "to": "5551999999999",
+    "name": "Ana Silva",
+    "phone": "5551926361529"
+  }
+  ```
+
+  `GET /message/{id}/status` — protegido; entrega de uma mensagem enviada por
+  esta API e ainda na memória (24 horas): `sent`, `server_ack`, `delivered`,
+  `read` ou `failed`. Id desconhecido ou expirado responde
+  `404 MESSAGE_NOT_FOUND`.
+
   `POST /contacts` — protegido; grava o nome na agenda da sessão e nos
   aparelhos ligados, para o chat deixar de aparecer como contato desconhecido:
 

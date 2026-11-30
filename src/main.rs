@@ -198,6 +198,11 @@ fn protected_router(personal_enabled: bool, api_key: Arc<str>) -> Router<AppStat
         .route("/message/code", post(api::messages::send_code_message))
         .route("/message/video", post(api::messages::send_video_message))
         .route("/message/image", post(api::messages::send_image_message))
+        .route(
+            "/message/contact",
+            post(api::messages::send_contact_message),
+        )
+        .route("/message/{id}/status", get(api::messages::message_status))
         .route("/contacts", post(api::messages::save_contact))
         .route("/whatsapp/status", get(api::whatsapp::status))
         .route("/whatsapp/qr", get(api::whatsapp::qr_code))

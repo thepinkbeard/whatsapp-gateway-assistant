@@ -48,10 +48,31 @@ pub struct GroupSummary {
 
 type TrackedMessages = Arc<RwLock<HashMap<String, TrackedMessage>>>;
 
+/// How far a tracked outgoing message has gotten.
+///
+/// Progress is `sent` → `server_ack` → `delivered` → `read`, and a later
+/// event never moves that backwards: `read` stays `read` when a delivery
+/// receipt shows up after it. `failed` is a server nack, a `ReceiptType::Sent`
+/// receipt (sent but not delivered: the peer is feature-incapable), or
+/// `ReceiptType::ServerError`. It replaces `sent` and `server_ack` and then
+/// sticks, unless a later `delivered` or `read` arrives — those mean a device
+/// did get the message. `played` is stored as `read`. Other receipt types are
+/// ignored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryStatus {
+    Sent,
+    ServerAck,
+    Delivered,
+    Read,
+    Failed,
+}
+
 #[derive(Clone)]
 struct TrackedMessage {
     masked_phone: String,
     created_at: Instant,
+    status: DeliveryStatus,
 }
 
 const TRACKED_MESSAGE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -149,8 +170,13 @@ impl WhatsAppService {
                     };
                     let message_id = ack.id.clone();
                     let error_code = ack.error.clone();
-                    let tracked_message = tracked_messages.read().await.get(&message_id).cloned();
-                    let Some(tracked_message) = tracked_message else {
+                    let next = match error_code {
+                        Some(_) => DeliveryStatus::Failed,
+                        None => DeliveryStatus::ServerAck,
+                    };
+                    let Some(tracked_message) =
+                        note_delivery_status(&tracked_messages, &message_id, next).await
+                    else {
                         return;
                     };
 
@@ -176,8 +202,12 @@ impl WhatsAppService {
                         return;
                     };
                     let message_ids = receipt.message_ids.clone();
+                    let next = status_from_receipt(&receipt.r#type);
                     let receipt_type = format!("{:?}", receipt.r#type);
                     for message_id in message_ids {
+                        if let Some(next) = next {
+                            note_delivery_status(&tracked_messages, &message_id, next).await;
+                        }
                         let tracked_message =
                             tracked_messages.read().await.get(&message_id).cloned();
                         if let Some(tracked_message) = tracked_message {
@@ -344,6 +374,51 @@ impl WhatsAppService {
         let sent = Sent::new("buttons", message.clone());
         self.send_message(phone, quick_reply_message(message, buttons), sent)
             .await
+    }
+
+    /// Sends `contact_phone` to `to` as a WhatsApp contact card.
+    ///
+    /// `contact_phone` is already normalized. The card's `waid` prefers the
+    /// phone JID from `is_on_whatsapp` and falls back to that normalized number.
+    pub async fn send_contact(
+        &self,
+        to: String,
+        name: String,
+        contact_phone: String,
+    ) -> Result<String, AppError> {
+        let wa_user = self.contact_wa_user(&contact_phone).await;
+        let vcard = contact_vcard(&name, &wa_user);
+        let message = contact_card_message(name.clone(), vcard);
+        let sent = Sent::new("contact", format!("[contato: {name}]"));
+        self.send_message(to, message, sent).await
+    }
+
+    /// Delivery state for a message this process submitted, if it is still tracked.
+    pub async fn message_delivery_status(&self, message_id: &str) -> Option<DeliveryStatus> {
+        delivery_status(&self.tracked_messages, message_id).await
+    }
+
+    async fn contact_wa_user(&self, phone: &str) -> String {
+        if !self.client.is_connected() {
+            return phone.to_owned();
+        }
+        let query = Jid::pn(phone);
+        match self
+            .client
+            .contacts()
+            .is_on_whatsapp(std::slice::from_ref(&query))
+            .await
+        {
+            Ok(results) => wa_user_from_lookup(&results, phone),
+            Err(error) => {
+                warn!(
+                    phone = %mask_phone(phone),
+                    error = %error,
+                    "WhatsApp contact lookup failed; card uses the normalized number"
+                );
+                phone.to_owned()
+            }
+        }
     }
 
     pub async fn save_contact(
@@ -821,8 +896,84 @@ async fn track_message(tracked_messages: &TrackedMessages, message_id: &str, mas
         TrackedMessage {
             masked_phone: masked_phone.to_owned(),
             created_at: now,
+            status: DeliveryStatus::Sent,
         },
     );
+}
+
+fn is_fresh(message: &TrackedMessage, now: Instant) -> bool {
+    now.duration_since(message.created_at) < TRACKED_MESSAGE_TTL
+}
+
+async fn delivery_status(
+    tracked_messages: &TrackedMessages,
+    message_id: &str,
+) -> Option<DeliveryStatus> {
+    let tracked_messages = tracked_messages.read().await;
+    let message = tracked_messages.get(message_id)?;
+    is_fresh(message, Instant::now()).then_some(message.status)
+}
+
+async fn note_delivery_status(
+    tracked_messages: &TrackedMessages,
+    message_id: &str,
+    next: DeliveryStatus,
+) -> Option<TrackedMessage> {
+    let current = {
+        let tracked_messages = tracked_messages.read().await;
+        let message = tracked_messages.get(message_id)?;
+        if !is_fresh(message, Instant::now()) {
+            return None;
+        }
+        message.clone()
+    };
+    let updated = advance_status(current.status, next);
+    if updated == current.status {
+        return Some(current);
+    }
+    let mut tracked_messages = tracked_messages.write().await;
+    let message = tracked_messages.get_mut(message_id)?;
+    if !is_fresh(message, Instant::now()) {
+        return None;
+    }
+    message.status = advance_status(message.status, next);
+    Some(message.clone())
+}
+
+fn advance_status(current: DeliveryStatus, next: DeliveryStatus) -> DeliveryStatus {
+    match current {
+        DeliveryStatus::Read => DeliveryStatus::Read,
+        DeliveryStatus::Failed => match next {
+            DeliveryStatus::Delivered | DeliveryStatus::Read => next,
+            DeliveryStatus::Sent | DeliveryStatus::ServerAck | DeliveryStatus::Failed => {
+                DeliveryStatus::Failed
+            }
+        },
+        DeliveryStatus::Delivered => match next {
+            DeliveryStatus::Read => DeliveryStatus::Read,
+            DeliveryStatus::Sent
+            | DeliveryStatus::ServerAck
+            | DeliveryStatus::Delivered
+            | DeliveryStatus::Failed => DeliveryStatus::Delivered,
+        },
+        DeliveryStatus::ServerAck => match next {
+            DeliveryStatus::Delivered | DeliveryStatus::Read | DeliveryStatus::Failed => next,
+            DeliveryStatus::Sent | DeliveryStatus::ServerAck => DeliveryStatus::ServerAck,
+        },
+        DeliveryStatus::Sent => next,
+    }
+}
+
+fn status_from_receipt(
+    receipt_type: &whatsapp_rust::wacore::types::presence::ReceiptType,
+) -> Option<DeliveryStatus> {
+    use whatsapp_rust::wacore::types::presence::ReceiptType;
+    match receipt_type {
+        ReceiptType::Delivered => Some(DeliveryStatus::Delivered),
+        ReceiptType::Read | ReceiptType::Played => Some(DeliveryStatus::Read),
+        ReceiptType::Sent | ReceiptType::ServerError => Some(DeliveryStatus::Failed),
+        _ => None,
+    }
 }
 
 pub fn normalize_phone(value: &str) -> Result<String, AppError> {
@@ -858,6 +1009,95 @@ fn without_brazil_ninth_digit(digits: String) -> String {
     digits
 }
 
+/// vCard 3.0 for a WhatsApp contact card.
+///
+/// `wa_user` is the user part of the JID (digits). A Brazilian mobile stored as
+/// `55` + DDD + 8 digits gets the ninth digit back on the displayed number:
+/// `555126361529` is shown as `+55 51 92636-1529`. Any other number is `+`
+/// plus the digits. `wa_user` itself stays without that ninth digit.
+fn contact_vcard(name: &str, wa_user: &str) -> String {
+    let wa_user = without_brazil_ninth_digit(wa_user.to_owned());
+    let display = format_contact_number(&wa_user);
+    format!(
+        "BEGIN:VCARD\nVERSION:3.0\nFN:{}\nTEL;type=CELL;type=VOICE;waid={wa_user}:{display}\nEND:VCARD",
+        escape_vcard_text(name),
+    )
+}
+
+fn format_contact_number(digits: &str) -> String {
+    let Some(display) = brazilian_mobile_display(digits) else {
+        return format!("+{digits}");
+    };
+    display
+}
+
+/// `55` + DDD + 8 subscriber digits, the form [`without_brazil_ninth_digit`]
+/// stores. The card puts the 9 back (`555126361529` → `+55 51 92636-1529`).
+/// That sample's subscriber starts with 2, so the 9 is restored for every
+/// 12-digit `55` number, not only when the subscriber starts with 6–9.
+fn brazilian_mobile_display(digits: &str) -> Option<String> {
+    if digits.len() != 12 || !digits.starts_with("55") {
+        return None;
+    }
+    let ddd = &digits[2..4];
+    let subscriber = &digits[4..];
+    Some(format!(
+        "+55 {ddd} 9{}-{}",
+        &subscriber[..4],
+        &subscriber[4..]
+    ))
+}
+
+fn escape_vcard_text(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '\\' => escaped.push_str("\\\\"),
+            ',' => escaped.push_str("\\,"),
+            ';' => escaped.push_str("\\;"),
+            '\n' | '\r' => escaped.push_str("\\n"),
+            _ => escaped.push(character),
+        }
+    }
+    escaped
+}
+
+fn contact_card_message(name: String, vcard: String) -> wa::Message {
+    wa::Message {
+        contact_message: MessageField::some(wa::message::ContactMessage {
+            display_name: Some(name),
+            vcard: Some(vcard),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn wa_user_from_lookup(results: &[whatsapp_rust::IsOnWhatsAppResult], fallback: &str) -> String {
+    let result = results
+        .iter()
+        .find(|result| result.is_registered)
+        .or_else(|| results.first());
+    canonical_wa_user(
+        result.map(|result| &result.jid),
+        result.and_then(|result| result.pn_jid.as_ref()),
+        fallback,
+    )
+}
+
+fn canonical_wa_user(primary: Option<&Jid>, alternate: Option<&Jid>, fallback: &str) -> String {
+    let user = primary
+        .and_then(phone_user)
+        .or_else(|| alternate.and_then(phone_user))
+        .unwrap_or(fallback);
+    without_brazil_ninth_digit(user.to_owned())
+}
+
+fn phone_user(jid: &Jid) -> Option<&str> {
+    let user = jid.user();
+    (jid.is_pn() && !user.is_empty()).then_some(user)
+}
+
 pub(crate) fn mask_phone(phone: &str) -> String {
     let visible_prefix = phone.chars().take(5).collect::<String>();
     let visible_suffix = phone
@@ -880,16 +1120,23 @@ pub(crate) fn mask_phone(phone: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, sync::Arc};
+    use std::{
+        collections::HashMap,
+        sync::Arc,
+        time::{Duration, Instant},
+    };
 
     use tokio::sync::RwLock;
 
     use super::{
-        StoredQuote, TrackedMessages, bold_copy_code, copy_code_message, message_replying_to,
-        normalize_phone, quick_reply_message, track_message,
+        DeliveryStatus, StoredQuote, TRACKED_MESSAGE_TTL, TrackedMessage, TrackedMessages,
+        advance_status, bold_copy_code, canonical_wa_user, contact_card_message, contact_vcard,
+        copy_code_message, delivery_status, message_replying_to, normalize_phone,
+        note_delivery_status, quick_reply_message, status_from_receipt, track_message,
     };
     use crate::whatsapp::client::Jid;
     use whatsapp_rust::prelude::MessageExt;
+    use whatsapp_rust::wacore::types::presence::ReceiptType;
 
     #[test]
     fn quotes_the_stored_message() {
@@ -976,6 +1223,166 @@ mod tests {
                 .map(|message| message.masked_phone.as_str()),
             Some("55519*****565")
         ));
+        assert_eq!(
+            tracked_message.as_ref().map(|message| message.status),
+            Some(DeliveryStatus::Sent)
+        );
+    }
+
+    #[test]
+    fn delivery_status_does_not_move_backwards() {
+        use DeliveryStatus::{Delivered, Failed, Read, Sent, ServerAck};
+        assert_eq!(advance_status(Sent, ServerAck), ServerAck);
+        assert_eq!(advance_status(ServerAck, Delivered), Delivered);
+        assert_eq!(advance_status(Delivered, Read), Read);
+        assert_eq!(advance_status(Sent, Read), Read);
+        assert_eq!(advance_status(Read, Delivered), Read);
+        assert_eq!(advance_status(Read, Failed), Read);
+        assert_eq!(advance_status(Delivered, Failed), Delivered);
+        assert_eq!(advance_status(Delivered, ServerAck), Delivered);
+        assert_eq!(advance_status(ServerAck, Failed), Failed);
+        assert_eq!(advance_status(Sent, Failed), Failed);
+        assert_eq!(advance_status(Failed, ServerAck), Failed);
+        assert_eq!(advance_status(Failed, Sent), Failed);
+        assert_eq!(advance_status(Failed, Delivered), Delivered);
+        assert_eq!(advance_status(Failed, Read), Read);
+    }
+
+    #[test]
+    fn receipt_types_map_through_the_enum() {
+        assert_eq!(
+            status_from_receipt(&ReceiptType::Delivered),
+            Some(DeliveryStatus::Delivered)
+        );
+        assert_eq!(
+            status_from_receipt(&ReceiptType::Read),
+            Some(DeliveryStatus::Read)
+        );
+        assert_eq!(
+            status_from_receipt(&ReceiptType::Played),
+            Some(DeliveryStatus::Read)
+        );
+        assert_eq!(
+            status_from_receipt(&ReceiptType::Sent),
+            Some(DeliveryStatus::Failed)
+        );
+        assert_eq!(
+            status_from_receipt(&ReceiptType::ServerError),
+            Some(DeliveryStatus::Failed)
+        );
+        assert_eq!(status_from_receipt(&ReceiptType::ReadSelf), None);
+        assert_eq!(status_from_receipt(&ReceiptType::PlayedSelf), None);
+        assert_eq!(status_from_receipt(&ReceiptType::Retry), None);
+        assert_eq!(status_from_receipt(&ReceiptType::Sender), None);
+    }
+
+    #[tokio::test]
+    async fn tracked_status_advances_until_read_and_unknown_ids_are_missing() {
+        let tracked_messages: TrackedMessages = Arc::new(RwLock::new(HashMap::new()));
+        track_message(&tracked_messages, "3EB0", "55519*****565").await;
+        assert_eq!(
+            delivery_status(&tracked_messages, "3EB0").await,
+            Some(DeliveryStatus::Sent)
+        );
+        note_delivery_status(&tracked_messages, "3EB0", DeliveryStatus::ServerAck).await;
+        note_delivery_status(&tracked_messages, "3EB0", DeliveryStatus::Delivered).await;
+        note_delivery_status(&tracked_messages, "3EB0", DeliveryStatus::Read).await;
+        note_delivery_status(&tracked_messages, "3EB0", DeliveryStatus::Delivered).await;
+        assert_eq!(
+            delivery_status(&tracked_messages, "3EB0").await,
+            Some(DeliveryStatus::Read)
+        );
+        assert_eq!(delivery_status(&tracked_messages, "missing").await, None);
+    }
+
+    #[tokio::test]
+    async fn expired_tracked_message_has_no_status() {
+        let tracked_messages: TrackedMessages = Arc::new(RwLock::new(HashMap::new()));
+        let created_at = Instant::now()
+            .checked_sub(TRACKED_MESSAGE_TTL + Duration::from_secs(1))
+            .expect("instant in the past");
+        tracked_messages.write().await.insert(
+            "old".to_owned(),
+            TrackedMessage {
+                masked_phone: "55519*****565".to_owned(),
+                created_at,
+                status: DeliveryStatus::Delivered,
+            },
+        );
+        assert_eq!(delivery_status(&tracked_messages, "old").await, None);
+        assert!(
+            note_delivery_status(&tracked_messages, "old", DeliveryStatus::Read)
+                .await
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn contact_vcard_restores_the_brazilian_ninth_digit() {
+        let with_nine = contact_vcard("Ana Silva", "5551926361529");
+        let without_nine = contact_vcard("Ana Silva", "555126361529");
+        let expected = "\
+BEGIN:VCARD
+VERSION:3.0
+FN:Ana Silva
+TEL;type=CELL;type=VOICE;waid=555126361529:+55 51 92636-1529
+END:VCARD";
+        assert_eq!(with_nine, expected);
+        assert_eq!(without_nine, expected);
+
+        let mobile = contact_vcard("Ana", "5551987654321");
+        assert_eq!(
+            mobile,
+            "\
+BEGIN:VCARD
+VERSION:3.0
+FN:Ana
+TEL;type=CELL;type=VOICE;waid=555187654321:+55 51 98765-4321
+END:VCARD"
+        );
+    }
+
+    #[test]
+    fn contact_vcard_leaves_non_brazilian_numbers_unspaced() {
+        let vcard = contact_vcard("Ann", "14155552671");
+        assert!(vcard.contains("TEL;type=CELL;type=VOICE;waid=14155552671:+14155552671"));
+    }
+
+    #[test]
+    fn contact_vcard_escapes_fn_special_characters() {
+        let vcard = contact_vcard("A\\B, C;\nD", "14155552671");
+        assert!(vcard.contains("FN:A\\\\B\\, C\\;\\nD\n"));
+    }
+
+    #[test]
+    fn contact_card_message_carries_display_name_and_vcard() {
+        let vcard = contact_vcard("Ana", "555126361529");
+        let message = contact_card_message("Ana".to_owned(), vcard.clone());
+        let contact = message
+            .contact_message
+            .as_option()
+            .expect("contact message");
+        assert_eq!(contact.display_name.as_deref(), Some("Ana"));
+        assert_eq!(contact.vcard.as_deref(), Some(vcard.as_str()));
+    }
+
+    #[test]
+    fn contact_wa_user_prefers_a_phone_jid_and_strips_the_ninth_digit() {
+        let with_nine = Jid::pn("5551926361529");
+        assert_eq!(
+            canonical_wa_user(Some(&with_nine), None, "14155552671"),
+            "555126361529"
+        );
+        let lid = Jid::lid("100000001");
+        let pn = Jid::pn("14155552671");
+        assert_eq!(
+            canonical_wa_user(Some(&lid), Some(&pn), "555126361529"),
+            "14155552671"
+        );
+        assert_eq!(
+            canonical_wa_user(None, None, "5551926361529"),
+            "555126361529"
+        );
     }
 
     #[test]
