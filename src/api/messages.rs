@@ -1,11 +1,14 @@
-use axum::{Json, extract::State, extract::rejection::JsonRejection};
+use axum::{
+    Json,
+    extract::{Path, State, rejection::JsonRejection},
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     AppState,
     error::AppError,
     media::{self, MediaKind},
-    whatsapp::service::normalize_phone,
+    whatsapp::service::{DeliveryStatus, normalize_phone},
 };
 
 #[derive(Debug, Deserialize)]
@@ -34,6 +37,13 @@ pub struct ContactRequest {
     pub phone: String,
     pub full_name: String,
     pub first_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ContactCardRequest {
+    pub to: String,
+    pub name: String,
+    pub phone: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,6 +77,12 @@ pub struct ImageMessageRequest {
 pub struct MessageResponse {
     pub success: bool,
     pub message_id: String,
+}
+
+#[derive(Serialize)]
+pub struct MessageStatusResponse {
+    pub message_id: String,
+    pub status: DeliveryStatus,
 }
 
 pub async fn send_message(
@@ -120,6 +136,39 @@ pub async fn send_buttons_message(
         success: true,
         message_id,
     }))
+}
+
+pub async fn send_contact_message(
+    State(state): State<AppState>,
+    request: Result<Json<ContactCardRequest>, JsonRejection>,
+) -> Result<Json<MessageResponse>, AppError> {
+    let request = request
+        .map_err(|_| AppError::InvalidRequest("Invalid JSON body"))?
+        .0;
+    let to = normalize_phone(&request.to)?;
+    let phone = normalize_phone(&request.phone)?;
+    let name = validate_contact_name(&request.name, 80)?;
+    let message_id = state.whatsapp.send_contact(to, name, phone).await?;
+    Ok(Json(MessageResponse {
+        success: true,
+        message_id,
+    }))
+}
+
+pub async fn message_status(
+    State(state): State<AppState>,
+    Path(message_id): Path<String>,
+) -> Result<Json<MessageStatusResponse>, AppError> {
+    let status = state.whatsapp.message_delivery_status(&message_id).await;
+    delivery_status_response(message_id, status)
+}
+
+fn delivery_status_response(
+    message_id: String,
+    status: Option<DeliveryStatus>,
+) -> Result<Json<MessageStatusResponse>, AppError> {
+    let status = status.ok_or(AppError::MessageNotFound)?;
+    Ok(Json(MessageStatusResponse { message_id, status }))
 }
 
 pub async fn save_contact(
@@ -280,11 +329,23 @@ fn validate_copy_code(value: &str) -> Result<(), AppError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ButtonRequest, ImageMessageRequest, MessageRequest, validate_buttons,
-        validate_contact_name, validate_copy_code,
+    use axum::{
+        Router,
+        body::Body,
+        extract::Path,
+        http::{Request, StatusCode},
+        routing::get,
     };
-    use crate::{media, whatsapp::service::normalize_phone};
+    use tower::ServiceExt;
+
+    use super::{
+        ButtonRequest, ContactCardRequest, ImageMessageRequest, MessageRequest,
+        delivery_status_response, validate_buttons, validate_contact_name, validate_copy_code,
+    };
+    use crate::{
+        media,
+        whatsapp::service::{DeliveryStatus, normalize_phone},
+    };
 
     #[test]
     fn image_request_carries_url_caption_and_optional_reply() {
@@ -348,6 +409,67 @@ mod tests {
                 title: "Vou atender".to_owned(),
             }])
             .is_err()
+        );
+    }
+
+    #[test]
+    fn contact_card_request_carries_recipient_name_and_phone() {
+        let request: ContactCardRequest = serde_json::from_str(
+            r#"{"to":"5551999999999","name":"Ana Silva","phone":"+55 51 92636-1529"}"#,
+        )
+        .unwrap();
+        assert_eq!(request.to, "5551999999999");
+        assert_eq!(request.name, "Ana Silva");
+        assert_eq!(request.phone, "+55 51 92636-1529");
+        assert!(validate_contact_name(&request.name, 80).is_ok());
+        assert!(validate_contact_name("", 80).is_err());
+    }
+
+    #[tokio::test]
+    async fn status_endpoint_returns_not_found_for_an_unknown_id() {
+        let app = Router::new().route(
+            "/message/{id}/status",
+            get(|Path(message_id): Path<String>| async move {
+                let status = (message_id == "3EB0").then_some(DeliveryStatus::Read);
+                delivery_status_response(message_id, status)
+            }),
+        );
+
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/message/missing/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let missing_body = axum::body::to_bytes(missing.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            missing_body.as_ref(),
+            br#"{"error":"MESSAGE_NOT_FOUND","message":"Message is unknown or its delivery status has expired"}"#
+        );
+
+        let known = app
+            .oneshot(
+                Request::builder()
+                    .uri("/message/3EB0/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(known.status(), StatusCode::OK);
+        let known_body = axum::body::to_bytes(known.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            known_body.as_ref(),
+            br#"{"message_id":"3EB0","status":"read"}"#
         );
     }
 
