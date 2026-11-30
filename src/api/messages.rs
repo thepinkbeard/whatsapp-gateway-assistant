@@ -145,14 +145,36 @@ pub async fn send_contact_message(
     let request = request
         .map_err(|_| AppError::InvalidRequest("Invalid JSON body"))?
         .0;
-    let to = normalize_phone(&request.to)?;
-    let phone = normalize_phone(&request.phone)?;
-    let name = validate_contact_name(&request.name, 80)?;
-    let message_id = state.whatsapp.send_contact(to, name, phone).await?;
+    let message_id =
+        perform_send_contact(&state, &request.to, &request.name, &request.phone).await?;
     Ok(Json(MessageResponse {
         success: true,
         message_id,
     }))
+}
+
+/// Shared by HTTP `POST /message/contact` and the MCP `send_contact` tool.
+pub async fn perform_send_contact(
+    state: &AppState,
+    to: &str,
+    name: &str,
+    phone: &str,
+) -> Result<String, AppError> {
+    let (to, name, phone) = contact_card_args(to, name, phone)?;
+    state.whatsapp.send_contact(to, name, phone).await
+}
+
+/// Phone and name checks for [`perform_send_contact`]. They run before
+/// `WhatsAppService::send_contact`, so a bad card never reaches the client.
+fn contact_card_args(
+    to: &str,
+    name: &str,
+    phone: &str,
+) -> Result<(String, String, String), AppError> {
+    let to = normalize_phone(to)?;
+    let phone = normalize_phone(phone)?;
+    let name = validate_contact_name(name, 80)?;
+    Ok((to, name, phone))
 }
 
 pub async fn message_status(
@@ -339,10 +361,11 @@ mod tests {
     use tower::ServiceExt;
 
     use super::{
-        ButtonRequest, ContactCardRequest, ImageMessageRequest, MessageRequest,
+        ButtonRequest, ContactCardRequest, ImageMessageRequest, MessageRequest, contact_card_args,
         delivery_status_response, validate_buttons, validate_contact_name, validate_copy_code,
     };
     use crate::{
+        error::AppError,
         media,
         whatsapp::service::{DeliveryStatus, normalize_phone},
     };
@@ -471,6 +494,27 @@ mod tests {
             known_body.as_ref(),
             br#"{"message_id":"3EB0","status":"read"}"#
         );
+    }
+
+    #[test]
+    fn perform_send_contact_rejects_invalid_phone_and_empty_name_before_sending() {
+        assert!(matches!(
+            contact_card_args("nope", "Ana Silva", "5551999999999"),
+            Err(AppError::InvalidRequest("Invalid phone number"))
+        ));
+        assert!(matches!(
+            contact_card_args("5551999999999", "Ana Silva", "12"),
+            Err(AppError::InvalidRequest("Invalid phone number"))
+        ));
+        assert!(matches!(
+            contact_card_args("5551999999999", "  ", "5551888888888"),
+            Err(AppError::InvalidRequest("Invalid contact name"))
+        ));
+        let (to, name, phone) =
+            contact_card_args("5551999999999", " Ana Silva ", "+55 51 92636-1529").unwrap();
+        assert_eq!(to, "555199999999");
+        assert_eq!(name, "Ana Silva");
+        assert_eq!(phone, "555126361529");
     }
 
     #[test]

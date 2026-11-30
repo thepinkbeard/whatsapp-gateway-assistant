@@ -107,6 +107,16 @@ struct SendImageParams {
     reply_to: Option<String>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SendContactParams {
+    /// Telefone com DDI de quem recebe o cartão. Só os dígitos importam.
+    to: String,
+    /// Nome exibido no cartão.
+    name: String,
+    /// Telefone com DDI do contato no cartão. Só os dígitos importam.
+    phone: String,
+}
+
 #[tool_router]
 impl GatewayMcp {
     #[tool(
@@ -195,6 +205,23 @@ impl GatewayMcp {
     }
 
     #[tool(
+        description = "Envia um cartão de contato pelo WhatsApp da Preto no Branco. to é o telefone de quem recebe, name o nome no cartão e phone o telefone do contato. O cartão aparece com o botão Conversar. O waid sem o nono dígito do celular brasileiro fica a cargo do gateway."
+    )]
+    async fn send_contact(
+        &self,
+        Parameters(params): Parameters<SendContactParams>,
+    ) -> Result<CallToolResult, McpError> {
+        match messages::perform_send_contact(&self.state, &params.to, &params.name, &params.phone)
+            .await
+        {
+            Ok(message_id) => {
+                json_ok(&json!({ "sent": true, "to": params.to, "message_id": message_id }))
+            }
+            Err(error) => tool_error(error.to_string()),
+        }
+    }
+
+    #[tool(
         description = "Devolve a conversa ao plantão. Só funciona para um telefone que esteja em espera. O plantão abre o chamado, manda o alarme e a confirmação."
     )]
     async fn escalate_to_oncall(
@@ -251,7 +278,7 @@ fn tool_error(message: impl Into<String>) -> Result<CallToolResult, McpError> {
 
 #[cfg(test)]
 mod tests {
-    use super::SendImageParams;
+    use super::{SendContactParams, SendImageParams};
     use schemars::schema_for;
     use serde_json::Value;
 
@@ -297,5 +324,61 @@ mod tests {
         .unwrap();
         assert!(params.caption.is_none());
         assert!(params.reply_to.is_none());
+    }
+
+    #[test]
+    fn send_contact_schema_exposes_to_name_and_phone_without_reply_to() {
+        let schema = schema_for!(SendContactParams);
+        let json = serde_json::to_value(schema).expect("schema json");
+        let properties = json
+            .pointer("/properties")
+            .and_then(Value::as_object)
+            .expect("properties");
+        for key in ["to", "name", "phone"] {
+            assert!(
+                properties.contains_key(key),
+                "missing schema property {key}"
+            );
+        }
+        assert!(
+            !properties.contains_key("reply_to"),
+            "send_contact has no quote support"
+        );
+        let required = json
+            .pointer("/required")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for key in ["to", "name", "phone"] {
+            assert!(
+                required.iter().any(|value| value.as_str() == Some(key)),
+                "missing required property {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn send_contact_params_deserialize() {
+        let params: SendContactParams = serde_json::from_value(serde_json::json!({
+            "to": "5551999999999",
+            "name": "Ana Silva",
+            "phone": "+55 51 92636-1529"
+        }))
+        .unwrap();
+        assert_eq!(params.to, "5551999999999");
+        assert_eq!(params.name, "Ana Silva");
+        assert_eq!(params.phone, "+55 51 92636-1529");
+    }
+
+    #[test]
+    fn send_contact_params_reject_missing_fields() {
+        for body in [
+            serde_json::json!({ "name": "Ana Silva", "phone": "5551926361529" }),
+            serde_json::json!({ "to": "5551999999999", "phone": "5551926361529" }),
+            serde_json::json!({ "to": "5551999999999", "name": "Ana Silva" }),
+            serde_json::json!({}),
+        ] {
+            assert!(serde_json::from_value::<SendContactParams>(body).is_err());
+        }
     }
 }
