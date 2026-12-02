@@ -44,9 +44,9 @@ Na primeira inicialização, consulte `GET /whatsapp/qr` com `X-API-Key` para ob
 
   O toque volta no webhook de entrada como texto. O valor é o `id` do botão.
 
-  `POST /message/code` — protegido; envia uma mensagem interativa com botão
-  nativo **Copiar código**. O código é colocado em negrito automaticamente no
-  texto quando aparece no campo `message`:
+  `POST /message/code` — protegido; envia texto simples com o código em
+  negrito. O campo `copy_code` continua obrigatório e é o trecho destacado,
+  sem botão nativo:
 
   ```json
   {
@@ -56,9 +56,8 @@ Na primeira inicialização, consulte `GET /whatsapp/qr` com `X-API-Key` para ob
   }
   ```
 
-  Esse recurso usa uma mensagem interativa `cta_copy` do protocolo WhatsApp
-  Web. Não é um template oficial `AUTHENTICATION` da Meta, portanto a
-  renderização pode variar entre clientes do WhatsApp.
+  O botão nativo `cta_copy` não era entregue de forma confiável a alguns
+  celulares.
 
   `POST /message/video` — protegido; baixa um MP4 por HTTPS, sobe para o
   WhatsApp e envia como vídeo, com legenda opcional:

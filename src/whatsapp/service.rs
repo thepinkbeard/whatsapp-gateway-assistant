@@ -363,8 +363,7 @@ impl WhatsAppService {
             .await
     }
 
-    /// Sends a native interactive message whose button copies `copy_code` to
-    /// the recipient's clipboard. This is not a Meta Authentication template.
+    /// Sends a native interactive message with quick-reply buttons.
     pub async fn send_buttons(
         &self,
         phone: String,
@@ -444,6 +443,7 @@ impl WhatsAppService {
             })
     }
 
+    /// Sends plain text with `copy_code` in bold.
     pub async fn send_copy_code(
         &self,
         phone: String,
@@ -452,7 +452,7 @@ impl WhatsAppService {
     ) -> Result<String, AppError> {
         let message = bold_copy_code(message, &copy_code);
         let sent = Sent::new("code", message.clone());
-        self.send_message(phone, copy_code_message(message, copy_code), sent)
+        self.send_message(phone, wa::Message::text(message), sent)
             .await
     }
 
@@ -835,38 +835,6 @@ fn quick_reply_message(message: String, buttons: Vec<(String, String)>) -> wa::M
     }
 }
 
-fn copy_code_message(message: String, copy_code: String) -> wa::Message {
-    use wa::message::interactive_message::{
-        self, NativeFlowMessage, native_flow_message::NativeFlowButton,
-    };
-
-    let button_params = serde_json::json!({
-        "display_text": "Copiar código",
-        "copy_code": copy_code,
-    })
-    .to_string();
-
-    wa::Message {
-        interactive_message: MessageField::some(wa::message::InteractiveMessage {
-            body: MessageField::some(interactive_message::Body {
-                text: Some(message),
-            }),
-            interactive_message: Some(interactive_message::InteractiveMessage::NativeFlowMessage(
-                Box::new(NativeFlowMessage {
-                    buttons: vec![NativeFlowButton {
-                        name: Some("cta_copy".to_owned()),
-                        button_params_json: Some(button_params),
-                    }],
-                    message_params_json: Some("{}".to_owned()),
-                    message_version: Some(1),
-                }),
-            )),
-            ..Default::default()
-        }),
-        ..Default::default()
-    }
-}
-
 fn bold_copy_code(message: String, copy_code: &str) -> String {
     let bold_code = format!("*{copy_code}*");
     if message.contains(&bold_code) {
@@ -1131,8 +1099,8 @@ mod tests {
     use super::{
         DeliveryStatus, StoredQuote, TRACKED_MESSAGE_TTL, TrackedMessage, TrackedMessages,
         advance_status, bold_copy_code, canonical_wa_user, contact_card_message, contact_vcard,
-        copy_code_message, delivery_status, message_replying_to, normalize_phone,
-        note_delivery_status, quick_reply_message, status_from_receipt, track_message,
+        delivery_status, message_replying_to, normalize_phone, note_delivery_status,
+        quick_reply_message, status_from_receipt, track_message,
     };
     use crate::whatsapp::client::Jid;
     use whatsapp_rust::prelude::MessageExt;
@@ -1410,24 +1378,6 @@ END:VCARD"
         assert_eq!(
             native_flow.buttons[1].button_params_json.as_deref(),
             Some(r#"{"display_text":"Chamar outro","id":"handoff"}"#)
-        );
-    }
-
-    #[test]
-    fn copy_code_message_contains_a_native_copy_button() {
-        let message = copy_code_message("Seu código é 583921".to_owned(), "583921".to_owned());
-        let interactive = message
-            .interactive_message
-            .as_option()
-            .expect("interactive message must be present");
-        let Some(whatsapp_rust::prelude::wa::message::interactive_message::InteractiveMessage::NativeFlowMessage(native_flow)) = interactive.interactive_message.as_ref() else {
-            panic!("native flow must be present");
-        };
-        assert_eq!(native_flow.buttons.len(), 1);
-        assert_eq!(native_flow.buttons[0].name.as_deref(), Some("cta_copy"));
-        assert_eq!(
-            native_flow.buttons[0].button_params_json.as_deref(),
-            Some(r#"{"copy_code":"583921","display_text":"Copiar código"}"#)
         );
     }
 
