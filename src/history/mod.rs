@@ -16,7 +16,10 @@ use whatsapp_rust::wacore_binary::JidExt;
 
 use crate::{
     error::AppError,
-    observer::{message_text, phone_from_jids, resolve_sender_phone, unwrap_inbound_message},
+    observer::{
+        message_text, phone_from_jids, quoted_stanza_id, resolve_sender_phone,
+        unwrap_inbound_message,
+    },
     whatsapp::service::normalize_phone,
 };
 
@@ -274,6 +277,31 @@ impl MessageHistory {
                 ],
             )?;
             Ok(())
+        })
+        .await
+    }
+
+    /// Phone stored on a direct message this account sent, looked up by id.
+    /// Group rows, inbound rows, and rows without a phone are not a match.
+    async fn phone_of_sent_direct_message(
+        &self,
+        account: Account,
+        message_id: &str,
+    ) -> Result<Option<String>, AppError> {
+        let message_id = message_id.to_owned();
+        self.blocking(move |connection| {
+            let phone = connection
+                .query_row(
+                    "SELECT phone FROM messages
+                     WHERE account = ?1
+                       AND message_id = ?2
+                       AND from_me = 1
+                       AND is_group = 0",
+                    params![account.as_str(), message_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?;
+            Ok(phone.flatten().and_then(non_empty_phone))
         })
         .await
     }
@@ -633,6 +661,62 @@ fn non_empty_name(value: &str) -> Option<String> {
     }
 }
 
+fn non_empty_phone(phone: String) -> Option<String> {
+    let phone = phone.trim();
+    if phone.is_empty() {
+        None
+    } else {
+        Some(phone.to_owned())
+    }
+}
+
+/// Peer phone for an inbound direct chat whose sender is only an unresolved
+/// `@lid`: the quoted message, when it is one we sent in a direct chat, still
+/// has the recipient's number.
+///
+/// Groups, our own echoes, and a missing or non-direct quote return `None`.
+/// `announce` logs the inbound message id when a phone is actually used.
+pub(crate) async fn quoted_sender_phone(
+    history: &MessageHistory,
+    account: Account,
+    ctx: &MessageContext,
+    announce: bool,
+) -> Option<String> {
+    let source = &ctx.info.source;
+    if source.is_group || source.is_from_me || !is_conversation(&source.chat) {
+        return None;
+    }
+    let stanza_id = quoted_stanza_id(&ctx.message)?;
+    let phone = match history
+        .phone_of_sent_direct_message(account, &stanza_id)
+        .await
+    {
+        Ok(Some(phone)) => phone,
+        Ok(None) => return None,
+        Err(error) => {
+            warn!(
+                message_id = %ctx.info.id,
+                quoted_message_id = %stanza_id,
+                error = %error,
+                "Quoted message phone lookup failed"
+            );
+            return None;
+        }
+    };
+    let Ok(phone) = normalize_phone(&phone) else {
+        return None;
+    };
+    if announce {
+        info!(
+            message_id = %ctx.info.id,
+            quoted_message_id = %stanza_id,
+            reason = "quoted_message",
+            "Sender phone resolved from quoted message"
+        );
+    }
+    Some(phone)
+}
+
 pub async fn run_prune_loop(history: Arc<MessageHistory>) {
     let mut ticker = tokio::time::interval(PRUNE_EVERY);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -789,9 +873,11 @@ pub async fn record_seen(
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
         .unwrap_or(described);
-    let phone = counterpart_phone(ctx)
-        .await
-        .and_then(|phone| normalize_phone(&phone).ok());
+    let phone = match counterpart_phone(ctx).await {
+        Some(phone) => Some(phone),
+        None => quoted_sender_phone(history, account, ctx, false).await,
+    }
+    .and_then(|phone| normalize_phone(&phone).ok());
     let sender_name = non_empty_name(&ctx.info.push_name);
     let chat_name = resolve_chat_name(history, account, ctx).await;
     let message = NewMessage {
@@ -1571,6 +1657,54 @@ mod tests {
         assert!(stored.is_none() || stored.as_deref() != Some("Leonardo"));
         let chats = history.recent_chats(None, None, 10, now()).await.unwrap();
         assert_eq!(chats[0].id, peer);
+    }
+
+    #[tokio::test]
+    async fn sent_direct_message_phone_is_found_only_for_our_direct_chat() {
+        let history = MessageHistory::in_memory();
+        let phone = "555188888888";
+        let mut sent = message("3EB0DC9A85CF71F551DC2B", phone, now());
+        sent.from_me = true;
+        sent.kind = "buttons";
+        history.record(sent, now()).await.unwrap();
+        assert_eq!(
+            history
+                .phone_of_sent_direct_message(Account::Primary, "3EB0DC9A85CF71F551DC2B")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(phone)
+        );
+
+        history
+            .record(message("3EB0INBOUND", phone, now()), now())
+            .await
+            .unwrap();
+        assert_eq!(
+            history
+                .phone_of_sent_direct_message(Account::Primary, "3EB0INBOUND")
+                .await
+                .unwrap(),
+            None
+        );
+
+        let mut group = group_message("3EB0GROUP", "120363021033254949@g.us", None, now());
+        group.from_me = true;
+        history.record(group, now()).await.unwrap();
+        assert_eq!(
+            history
+                .phone_of_sent_direct_message(Account::Primary, "3EB0GROUP")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            history
+                .phone_of_sent_direct_message(Account::Primary, "3EB0MISSING")
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[test]

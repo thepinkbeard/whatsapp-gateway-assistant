@@ -3,6 +3,7 @@ mod store;
 mod validate;
 mod webhook;
 
+pub(crate) use inbound::quoted_stanza_id;
 pub use inbound::{
     dispatch_inbound, message_text, synthetic_oncall_message, unwrap_inbound_message,
 };

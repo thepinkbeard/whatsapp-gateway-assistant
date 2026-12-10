@@ -242,6 +242,7 @@ impl WhatsAppService {
                         inbound_webhook.as_ref(),
                         &ctx,
                         assistant.as_ref(),
+                        &history,
                         body,
                     )
                     .await;

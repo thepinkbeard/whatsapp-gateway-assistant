@@ -9,6 +9,7 @@ use super::{inbound_text, webhook::resolve_sender_phone};
 use crate::{
     assistant::{AssistantGate, HistoryMessage, spawn_webhook, to_chrono},
     config::InboundWebhook,
+    history::{Account, MessageHistory, quoted_sender_phone},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -114,7 +115,7 @@ fn future_proof_inner(message: &WaMessage) -> Option<&WaMessage> {
 
 /// Compact list of set protobuf fields (no bodies) for discard logs.
 pub fn message_shape(message: &WaMessage) -> String {
-    let flags: [(&str, bool); 19] = [
+    let flags: [(&str, bool); 20] = [
         ("conversation", message.conversation.is_some()),
         ("extended_text", message.extended_text_message.is_set()),
         ("ephemeral", message.ephemeral_message.is_set()),
@@ -139,6 +140,10 @@ pub fn message_shape(message: &WaMessage) -> String {
         (
             "interactive_response",
             message.interactive_response_message.is_set(),
+        ),
+        (
+            "template_button_reply",
+            message.template_button_reply_message.is_set(),
         ),
         ("image", message.image_message.is_set()),
         ("video", message.video_message.is_set()),
@@ -218,6 +223,7 @@ pub async fn dispatch_inbound(
     webhook: Option<&InboundWebhook>,
     ctx: &MessageContext,
     assistant: Option<&AssistantGate>,
+    history: &MessageHistory,
     text: Option<String>,
 ) {
     if webhook.is_none() && assistant.is_none() {
@@ -234,12 +240,17 @@ pub async fn dispatch_inbound(
         return;
     };
 
+    let sender_phone = match resolve_sender_phone(ctx).await {
+        Some(phone) => Some(phone),
+        None if ctx.info.source.is_group => None,
+        None => quoted_sender_phone(history, Account::Primary, ctx, true).await,
+    };
     let payload = build_inbound_payload(
         ctx.info.id.clone(),
         ctx.info.source.is_group,
         ctx.info.source.chat.to_string(),
         ctx.info.source.sender.to_string(),
-        resolve_sender_phone(ctx).await,
+        sender_phone,
         ctx.info.push_name.clone(),
         text,
         ctx.info.timestamp.to_rfc3339(),
@@ -335,6 +346,18 @@ pub fn button_reply_text(message: &whatsapp_rust::prelude::wa::Message) -> Optio
         return Some(text);
     }
 
+    if let Some(response) = message.template_button_reply_message.as_option() {
+        for value in [&response.selected_id, &response.selected_display_text] {
+            if let Some(text) = value
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+            {
+                return Some(text.to_owned());
+            }
+        }
+    }
+
     if let Some(response) = message.interactive_response_message.as_option()
         && let Some(body) = response.body.as_option()
         && let Some(text) = body
@@ -347,6 +370,33 @@ pub fn button_reply_text(message: &whatsapp_rust::prelude::wa::Message) -> Optio
     }
 
     None
+}
+
+/// Id of the message this one quotes (`context_info.stanza_id`), for a direct
+/// reply or a button tap. Wrappers such as ephemeral are peeled first.
+/// Empty ids are treated as absent.
+pub(crate) fn quoted_stanza_id(message: &WaMessage) -> Option<String> {
+    let message = unwrap_inbound_message(message);
+    macro_rules! from {
+        ($field:ident) => {
+            message
+                .$field
+                .as_option()
+                .and_then(|inner| inner.context_info.as_option())
+                .and_then(|context| {
+                    context
+                        .stanza_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                })
+        };
+    }
+    from!(interactive_response_message)
+        .or_else(|| from!(buttons_response_message))
+        .or_else(|| from!(extended_text_message))
+        .or_else(|| from!(template_button_reply_message))
+        .map(str::to_owned)
 }
 
 fn reply_from_params(params: &str) -> Option<String> {
@@ -414,8 +464,8 @@ mod tests {
     use whatsapp_rust::prelude::{MessageExt, MessageField};
 
     use super::{
-        build_inbound_payload, button_reply_text, message_shape, message_text, should_divert,
-        synthetic_oncall_message, unwrap_inbound_message,
+        build_inbound_payload, button_reply_text, message_shape, message_text, quoted_stanza_id,
+        should_divert, synthetic_oncall_message, unwrap_inbound_message,
     };
 
     fn conversation(text: &str) -> whatsapp_rust::prelude::wa::Message {
@@ -703,6 +753,125 @@ mod tests {
         assert_eq!(json["event"], "inbound_message");
         assert_eq!(json["is_group"], true);
         assert_eq!(json["sender_phone"], serde_json::Value::Null);
+    }
+
+    fn quote_context(stanza_id: &str) -> whatsapp_rust::prelude::wa::ContextInfo {
+        whatsapp_rust::prelude::wa::ContextInfo {
+            stanza_id: Some(stanza_id.to_owned()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn quoted_stanza_id_comes_from_reply_types() {
+        use whatsapp_rust::prelude::wa::message::{
+            ButtonsResponseMessage, InteractiveResponseMessage, TemplateButtonReplyMessage,
+        };
+
+        let cases = [
+            (
+                "3EB0INTERACTIVE",
+                whatsapp_rust::prelude::wa::Message {
+                    interactive_response_message: MessageField::some(InteractiveResponseMessage {
+                        context_info: MessageField::some(quote_context("3EB0INTERACTIVE")),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ),
+            (
+                "3EB0BUTTONS",
+                whatsapp_rust::prelude::wa::Message {
+                    buttons_response_message: MessageField::some(ButtonsResponseMessage {
+                        context_info: MessageField::some(quote_context("3EB0BUTTONS")),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ),
+            (
+                "3EB0TEXT",
+                whatsapp_rust::prelude::wa::Message {
+                    extended_text_message: MessageField::some(ExtendedTextMessage {
+                        text: Some("Ciente".to_owned()),
+                        context_info: MessageField::some(quote_context("3EB0TEXT")),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ),
+            (
+                "3EB0TEMPLATE",
+                whatsapp_rust::prelude::wa::Message {
+                    template_button_reply_message: MessageField::some(TemplateButtonReplyMessage {
+                        context_info: MessageField::some(quote_context("3EB0TEMPLATE")),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ),
+        ];
+
+        for (expected, message) in cases {
+            assert_eq!(
+                quoted_stanza_id(&message).as_deref(),
+                Some(expected),
+                "{expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn template_button_reply_is_read_as_text() {
+        use whatsapp_rust::prelude::wa::message::TemplateButtonReplyMessage;
+
+        let reply = whatsapp_rust::prelude::wa::Message {
+            template_button_reply_message: MessageField::some(TemplateButtonReplyMessage {
+                selected_id: Some("aware".to_owned()),
+                selected_display_text: Some("Ciente".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(message_text(&reply).as_deref(), Some("aware"));
+    }
+
+    #[test]
+    fn quoted_stanza_id_ignores_blank_ids_and_messages_without_a_quote() {
+        let blank = whatsapp_rust::prelude::wa::Message {
+            extended_text_message: MessageField::some(ExtendedTextMessage {
+                text: Some("Ciente".to_owned()),
+                context_info: MessageField::some(whatsapp_rust::prelude::wa::ContextInfo {
+                    stanza_id: Some("   ".to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(quoted_stanza_id(&blank), None);
+        assert_eq!(quoted_stanza_id(&conversation("sem citação")), None);
+    }
+
+    #[test]
+    fn quoted_stanza_id_unwraps_an_ephemeral_button_reply() {
+        use whatsapp_rust::prelude::wa::message::InteractiveResponseMessage;
+
+        let inner = whatsapp_rust::prelude::wa::Message {
+            interactive_response_message: MessageField::some(InteractiveResponseMessage {
+                context_info: MessageField::some(quote_context("3EB0EPHEMERAL")),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let wrapped = wrap_future_proof(
+            |message| whatsapp_rust::prelude::wa::Message {
+                ephemeral_message: MessageField::some(message),
+                ..Default::default()
+            },
+            inner,
+        );
+        assert_eq!(quoted_stanza_id(&wrapped).as_deref(), Some("3EB0EPHEMERAL"));
     }
 
     #[test]
