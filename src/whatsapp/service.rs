@@ -93,7 +93,7 @@ struct StoredQuote {
     message_id: String,
     sender_jid: String,
     chat_jid: String,
-    text: String,
+    quoted_message: wa::Message,
     created_at: Instant,
 }
 
@@ -846,12 +846,15 @@ async fn note_direct_message(cues: &ConversationCues, ctx: &MessageContext) {
     if ctx.info.source.is_from_me {
         return;
     }
-    if let Some(text) = message_text(&ctx.message) {
+    if message_text(&ctx.message).is_some() {
         cues.remember_quote(StoredQuote {
             message_id: ctx.info.id.clone(),
-            sender_jid: ctx.info.source.sender.to_string(),
-            chat_jid: ctx.info.source.chat.to_string(),
-            text,
+            // Group participant JIDs arrive with a device suffix (`:12@lid`).
+            // Quote context needs the bare user JID so clients can resolve the
+            // author instead of falling back to "Você".
+            sender_jid: ctx.info.source.sender.to_non_ad().to_string(),
+            chat_jid: ctx.info.source.chat.to_non_ad().to_string(),
+            quoted_message: ctx.message.get_base_message().clone(),
             created_at: Instant::now(),
         })
         .await;
@@ -875,15 +878,42 @@ fn message_replying_to(text: String, quote: &StoredQuote) -> Option<wa::Message>
 }
 
 fn quote_context_info(quote: &StoredQuote) -> Option<wa::ContextInfo> {
-    let sender = quote.sender_jid.parse::<Jid>().ok()?;
+    let sender = quote.sender_jid.parse::<Jid>().ok()?.to_non_ad();
     let chat = quote.chat_jid.parse::<Jid>().ok()?;
-    Some(build_quote_context_with_info(
+    // Same-chat reply: quoted chat and target chat are both this conversation,
+    // so `remote_jid` stays omitted (WA Web parity). `participant` is the
+    // original author, never the group JID.
+    let mut context = build_quote_context_with_info(
         quote.message_id.clone(),
         &sender,
         &chat,
         &chat,
-        &wa::Message::text(quote.text.clone()),
-    ))
+        &quote.quoted_message,
+    );
+    restore_quoted_mentions(&mut context, &quote.quoted_message);
+    Some(context)
+}
+
+/// `prepare_for_quote` strips `mentioned_jid` so a reply does not re-notify.
+/// The quoted preview still needs those JIDs to render `@Nome` instead of the
+/// raw `@<lid>` token stored in the message text.
+fn restore_quoted_mentions(context: &mut wa::ContextInfo, original: &wa::Message) {
+    let mentioned = original
+        .get_base_message()
+        .extended_text_message
+        .as_option()
+        .and_then(|ext| ext.context_info.as_option())
+        .map(|ctx| ctx.mentioned_jid.clone())
+        .filter(|jids| !jids.is_empty());
+    let Some(mentioned) = mentioned else {
+        return;
+    };
+    let Some(quoted) = context.quoted_message.as_option_mut() else {
+        return;
+    };
+    if let Some(ext) = quoted.extended_text_message.as_option_mut() {
+        ext.context_info.get_or_insert_default().mentioned_jid = mentioned;
+    }
 }
 
 fn quick_reply_message(message: String, buttons: Vec<(String, String)>) -> wa::Message {
@@ -1192,21 +1222,39 @@ mod tests {
         quick_reply_message, status_from_receipt, track_message,
     };
     use crate::whatsapp::client::Jid;
-    use whatsapp_rust::prelude::MessageExt;
+    use whatsapp_rust::prelude::*;
     use whatsapp_rust::wacore::types::presence::ReceiptType;
+
+    fn stored_quote(sender_jid: &str, chat_jid: &str, quoted_message: wa::Message) -> StoredQuote {
+        StoredQuote {
+            message_id: "ABC".to_owned(),
+            sender_jid: sender_jid.to_owned(),
+            chat_jid: chat_jid.to_owned(),
+            quoted_message,
+            created_at: std::time::Instant::now(),
+        }
+    }
+
+    fn quote_context_of(reply: &wa::Message) -> &wa::ContextInfo {
+        reply
+            .extended_text_message
+            .as_option()
+            .expect("extended text")
+            .context_info
+            .as_option()
+            .expect("context")
+    }
 
     #[test]
     fn quotes_the_stored_message() {
         let jid = Jid::pn("5551999999999");
         let quoted = message_replying_to(
             "Entendido".to_owned(),
-            &StoredQuote {
-                message_id: "ABC".to_owned(),
-                sender_jid: jid.to_string(),
-                chat_jid: jid.to_string(),
-                text: "que hrs tu chega?".to_owned(),
-                created_at: std::time::Instant::now(),
-            },
+            &stored_quote(
+                &jid.to_string(),
+                &jid.to_string(),
+                wa::Message::text("que hrs tu chega?"),
+            ),
         )
         .expect("quote");
         let extended = quoted
@@ -1214,7 +1262,7 @@ mod tests {
             .as_option()
             .expect("extended text");
         assert_eq!(extended.text.as_deref(), Some("Entendido"));
-        let context = extended.context_info.as_option().expect("context");
+        let context = quote_context_of(&quoted);
         assert_eq!(context.stanza_id.as_deref(), Some("ABC"));
         assert_eq!(
             context.participant.as_deref(),
@@ -1231,15 +1279,101 @@ mod tests {
     fn drops_a_quote_when_the_sender_jid_is_invalid() {
         let quoted = message_replying_to(
             "oi".to_owned(),
-            &StoredQuote {
-                message_id: "ABC".to_owned(),
-                sender_jid: "not a jid".to_owned(),
-                chat_jid: Jid::pn("5551999999999").to_string(),
-                text: "oi".to_owned(),
-                created_at: std::time::Instant::now(),
-            },
+            &stored_quote(
+                "not a jid",
+                &Jid::pn("5551999999999").to_string(),
+                wa::Message::text("oi"),
+            ),
         );
         assert!(quoted.is_none());
+    }
+
+    #[test]
+    fn group_quote_uses_lid_sender_without_device() {
+        let group = "120363045092521730@g.us";
+        let quoted = message_replying_to(
+            "Recebido".to_owned(),
+            &stored_quote(
+                "256706739212426:12@lid",
+                group,
+                wa::Message::text("o servidor caiu"),
+            ),
+        )
+        .expect("quote");
+        let context = quote_context_of(&quoted);
+        assert_eq!(context.participant.as_deref(), Some("256706739212426@lid"));
+        assert_ne!(context.participant.as_deref(), Some(group));
+        assert_eq!(context.remote_jid, None);
+        let preview = context
+            .quoted_message
+            .as_option()
+            .and_then(|message| message.text_content());
+        assert_eq!(preview, Some("o servidor caiu"));
+    }
+
+    #[test]
+    fn group_quote_uses_pn_sender_without_device() {
+        let group = "120363045092521730@g.us";
+        let quoted = message_replying_to(
+            "Recebido".to_owned(),
+            &stored_quote(
+                "5551999999999:28@s.whatsapp.net",
+                group,
+                wa::Message::text("o servidor caiu"),
+            ),
+        )
+        .expect("quote");
+        let context = quote_context_of(&quoted);
+        assert_eq!(
+            context.participant.as_deref(),
+            Some("5551999999999@s.whatsapp.net")
+        );
+        assert_ne!(context.participant.as_deref(), Some(group));
+        assert_eq!(context.remote_jid, None);
+    }
+
+    #[test]
+    fn group_quote_keeps_mentioned_jid_on_quoted_preview() {
+        let mentioned = "256706739212426@lid";
+        let original = wa::Message {
+            extended_text_message: whatsapp_rust::prelude::MessageField::some(
+                wa::message::ExtendedTextMessage {
+                    text: Some("@256706739212426 o servidor caiu".to_owned()),
+                    context_info: whatsapp_rust::prelude::MessageField::some(wa::ContextInfo {
+                        mentioned_jid: vec![mentioned.to_owned()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ),
+            ..Default::default()
+        };
+        let quoted = message_replying_to(
+            "Recebido".to_owned(),
+            &stored_quote(
+                "5551999999999:28@s.whatsapp.net",
+                "120363045092521730@g.us",
+                original,
+            ),
+        )
+        .expect("quote");
+        let context = quote_context_of(&quoted);
+        let preview = context.quoted_message.as_option().expect("quoted message");
+        assert_eq!(
+            preview.text_content(),
+            Some("@256706739212426 o servidor caiu")
+        );
+        let preview_mentions = preview
+            .extended_text_message
+            .as_option()
+            .and_then(|ext| ext.context_info.as_option())
+            .map(|ctx| ctx.mentioned_jid.as_slice())
+            .unwrap_or(&[]);
+        assert_eq!(preview_mentions, [mentioned]);
+        assert!(
+            context.mentioned_jid.is_empty(),
+            "the reply itself must not re-mention the quoted JIDs"
+        );
     }
 
     #[test]
