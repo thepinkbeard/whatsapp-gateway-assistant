@@ -10,6 +10,7 @@ pub struct Config {
     pub whatsapp_database_path: PathBuf,
     pub inbound_webhook: Option<InboundWebhook>,
     pub personal: Option<PersonalSettings>,
+    pub checkin: CheckinSettings,
     pub mcp: Option<McpSettings>,
     pub media: MediaSettings,
     pub transcribe: TranscribeSettings,
@@ -68,6 +69,14 @@ pub struct McpSettings {
     pub allowed_hosts: Vec<String>,
 }
 
+/// Check-in replies stay off the on-call webhook while a phone is armed.
+/// Independent of the personal assistant session.
+#[derive(Clone, Debug)]
+pub struct CheckinSettings {
+    pub webhook: Option<InboundWebhook>,
+    pub ttl: Duration,
+}
+
 /// Global inbound webhook. When set, every received text message is POSTed here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InboundWebhook {
@@ -99,6 +108,12 @@ pub enum ConfigError {
     InvalidPersonalTtl,
     #[error("MCP_ALLOWED_HOSTS must list at least one host")]
     InvalidMcpHosts,
+    #[error("CHECKIN_WEBHOOK_URL must be http or https")]
+    InvalidCheckinWebhookUrl,
+    #[error("CHECKIN_WEBHOOK_SECRET must be set when CHECKIN_WEBHOOK_URL is set")]
+    MissingCheckinWebhookSecret,
+    #[error("CHECKIN_TTL_HOURS must be a positive integer")]
+    InvalidCheckinTtl,
     #[error("MEDIA_MAX_MB must be a positive integer up to 64")]
     InvalidMediaMax,
     #[error("TRANSCRIBE_TIMEOUT_SECS must be a positive integer")]
@@ -128,6 +143,7 @@ impl Config {
             env::var("INBOUND_WEBHOOK_TOKEN").ok(),
         )?;
         let personal = personal_from_env()?;
+        let checkin = checkin_from_env()?;
         let mcp = mcp_from_env()?;
         let media = media_from_parts(
             env::var("MEDIA_ALLOWED_HOSTS").ok(),
@@ -144,6 +160,7 @@ impl Config {
                 .into(),
             inbound_webhook,
             personal,
+            checkin,
             mcp,
             media,
             transcribe,
@@ -311,6 +328,31 @@ fn personal_from_env() -> Result<Option<PersonalSettings>, ConfigError> {
                 .ok_or(ConfigError::InvalidPersonalTtl)?,
         ),
     }))
+}
+
+fn checkin_from_env() -> Result<CheckinSettings, ConfigError> {
+    let ttl_hours = required_positive("CHECKIN_TTL_HOURS", 24, ConfigError::InvalidCheckinTtl)?;
+    let webhook = match inbound_webhook_from_parts(
+        env::var("CHECKIN_WEBHOOK_URL").ok(),
+        env::var("CHECKIN_WEBHOOK_SECRET").ok(),
+    ) {
+        Ok(webhook) => webhook,
+        Err(ConfigError::InvalidInboundWebhookUrl) => {
+            return Err(ConfigError::InvalidCheckinWebhookUrl);
+        }
+        Err(ConfigError::MissingInboundWebhookToken) => {
+            return Err(ConfigError::MissingCheckinWebhookSecret);
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(CheckinSettings {
+        webhook,
+        ttl: Duration::from_secs(
+            ttl_hours
+                .checked_mul(60 * 60)
+                .ok_or(ConfigError::InvalidCheckinTtl)?,
+        ),
+    })
 }
 
 fn mcp_from_env() -> Result<Option<McpSettings>, ConfigError> {

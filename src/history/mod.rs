@@ -281,6 +281,45 @@ impl MessageHistory {
         .await
     }
 
+    /// One stored message by id, if it is still inside the retention window.
+    pub async fn message_by_id(
+        &self,
+        account: Account,
+        message_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<StoredMessage>, AppError> {
+        let message_id = message_id.to_owned();
+        let cutoff = (now - RETENTION).timestamp_millis();
+        self.blocking(move |connection| {
+            connection
+                .query_row(
+                    "SELECT account, message_id, chat_id, phone, is_group, from_me,
+                            sender_name, kind, text, at_ms
+                     FROM messages
+                     WHERE account = ?1 AND message_id = ?2 AND at_ms >= ?3",
+                    params![account.as_str(), message_id, cutoff],
+                    |row| {
+                        let account: String = row.get(0)?;
+                        let at_ms: i64 = row.get(9)?;
+                        Ok(StoredMessage {
+                            account: Account::parse(&account).unwrap_or(Account::Primary),
+                            message_id: row.get(1)?,
+                            chat_id: row.get(2)?,
+                            phone: row.get(3)?,
+                            is_group: row.get(4)?,
+                            from_me: row.get(5)?,
+                            sender_name: row.get(6)?,
+                            kind: row.get(7)?,
+                            text: row.get(8)?,
+                            timestamp: Utc.timestamp_millis_opt(at_ms).single().unwrap_or_default(),
+                        })
+                    },
+                )
+                .optional()
+        })
+        .await
+    }
+
     /// Phone stored on a direct message this account sent, looked up by id.
     /// Group rows, inbound rows, and rows without a phone are not a match.
     async fn phone_of_sent_direct_message(
@@ -1698,6 +1737,13 @@ mod tests {
                 .unwrap(),
             None
         );
+        let stored = history
+            .message_by_id(Account::Primary, "3EB0GROUP", now())
+            .await
+            .unwrap()
+            .expect("group row");
+        assert_eq!(stored.chat_id, "120363021033254949@g.us");
+        assert!(stored.is_group);
         assert_eq!(
             history
                 .phone_of_sent_direct_message(Account::Primary, "3EB0MISSING")

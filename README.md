@@ -27,7 +27,7 @@ Na primeira inicialização, consulte `GET /whatsapp/qr` com `X-API-Key` para ob
   }
   ```
 
-  `reply_to` é opcional. Quando vem preenchido com o `message_id` de uma mensagem direta recebida por este processo, a resposta cita essa mensagem. Sem o campo, ou se o id já não estiver em memória, o texto sai sem citação.
+  `to` é o telefone com DDI ou o JID de um grupo (`...@g.us`) em que a sessão participa. Envio por telefone continua igual. `reply_to` é opcional. Quando vem preenchido com o `message_id` de uma mensagem recebida por este processo, a resposta cita essa mensagem. Sem o campo, ou se o id já não estiver em memória, o texto sai sem citação.
 
   `POST /message/buttons` — protegido; envia uma mensagem interativa com até três respostas rápidas. O título de cada botão tem no máximo 20 caracteres:
 
@@ -196,9 +196,28 @@ Os observers por grupo continuam independentes.
   "sender_phone": "5551888888888",
   "sender_name": "Carlos",
   "text": "preciso de ajuda",
-  "timestamp": "2026-09-02T11:00:00+00:00"
+  "timestamp": "2026-09-02T11:00:00+00:00",
+  "mentioned_me": false,
+  "mentioned_jids": [],
+  "quote": null
 }
 ```
+
+`mentioned_me` é `true` quando `mentioned_jids` inclui o telefone ou o LID da
+conta da Preto no Branco. `mentioned_jids` é a lista crua do WhatsApp (pode
+vir vazia). `quote` é `null` quando a mensagem não cita outra; senão:
+
+```json
+{
+  "message_id": "3EB0QUOTE",
+  "sender_id": "5551999999999@s.whatsapp.net",
+  "sender_phone": "5551999999999",
+  "text": "alguém viu o alerta?"
+}
+```
+
+`sender_id`, `sender_phone` e `text` da citação podem ser `null` se o
+WhatsApp não trouxe o trecho ou o gateway ainda não resolveu o remetente.
 
 Os endpoints protegidos exigem `X-API-Key: <API_KEY>`.
 
@@ -345,7 +364,44 @@ Isso envia pela sessão principal e segura o telefone por `PERSONAL_ASSISTANT_TT
 
 A resposta é `{ "closed": true }` quando havia espera.
 
-Com `MCP_TOKEN`, as ações do assistente existem em `POST /mcp` (`Authorization: Bearer <MCP_TOKEN>`), com os nomes `send_assistant_message`, `send_image`, `send_contact`, `escalate_to_oncall` e `close_assistant_chat`. `send_image` usa a mesma allowlist `MEDIA_ALLOWED_HOSTS` que `POST /message/image`. `send_contact` envia o mesmo cartão de `POST /message/contact` (`to`, `name`, `phone`). `list_recent_chats` lista conversas das últimas 24 horas (mesmos parâmetros de `GET /messages/chats`) — use `query` com o nome do grupo (ex.: `Preto no Branco`) e passe o `id` retornado em `get_recent_messages`. `get_recent_messages` lê o [histórico das últimas 24 horas](#histórico-das-últimas-24-horas) com os mesmos parâmetros de `GET /messages/recent`. O host precisa estar em `MCP_ALLOWED_HOSTS`. Sem a sessão pessoal, o MCP não sobe. O prompt para o Grok está em [`docs/assistente-pessoal.md`](docs/assistente-pessoal.md).
+## Check-in
+
+Canal separado do assistente pessoal. Não usa `PERSONAL_WEBHOOK_URL`.
+
+Com `CHECKIN_WEBHOOK_URL` e `CHECKIN_WEBHOOK_SECRET`, `send_checkin_message`
+envia pela Preto no Branco e arma o telefone por `CHECKIN_TTL_HOURS` (padrão
+24). Enquanto a espera durar, **cada** resposta direta desse número vai para
+`CHECKIN_WEBHOOK_URL` (`Authorization: Bearer <CHECKIN_WEBHOOK_SECRET>`) como
+`checkin_reply`, e **não** para `INBOUND_WEBHOOK_URL`. Isso não dispara o
+alarme do plantão. `close_checkin_chat` libera o telefone. Grupo continua no
+webhook de plantão.
+
+```json
+{
+  "event": "checkin_reply",
+  "pending_phone": "5551888888888",
+  "message": {
+    "event": "inbound_message",
+    "message_id": "3EB0TEST",
+    "is_group": false,
+    "chat_id": "5551888888888@s.whatsapp.net",
+    "sender_id": "5551888888888@s.whatsapp.net",
+    "sender_phone": "5551888888888",
+    "sender_name": "Carlos",
+    "text": "ciente",
+    "timestamp": "2026-09-02T11:00:00+00:00",
+    "mentioned_me": false,
+    "mentioned_jids": [],
+    "quote": null
+  }
+}
+```
+
+O assistente pessoal (`send_assistant_message` / `PERSONAL_WEBHOOK_URL`) e
+`escalate_to_oncall` continuam como estão. Se o mesmo telefone estiver armado
+nos dois, o check-in ganha e a resposta não vai ao plantão.
+
+Com `MCP_TOKEN`, as ferramentas existem em `POST /mcp` (`Authorization: Bearer <MCP_TOKEN>`), com os nomes `send_assistant_message`, `send_image`, `send_contact`, `send_group_message`, `send_checkin_message`, `close_checkin_chat`, `escalate_to_oncall` e `close_assistant_chat`. `send_group_message` recebe `chat_id` (`...@g.us`), `message` e `reply_to` opcional. `send_checkin_message` recebe `to`, `message` e `reply_to` opcional. `send_image` usa a mesma allowlist `MEDIA_ALLOWED_HOSTS` que `POST /message/image`. `send_contact` envia o mesmo cartão de `POST /message/contact` (`to`, `name`, `phone`). `list_recent_chats` lista conversas das últimas 24 horas (mesmos parâmetros de `GET /messages/chats`) — use `query` com o nome do grupo (ex.: `Preto no Branco`) e passe o `id` retornado em `get_recent_messages`. `get_recent_messages` lê o [histórico das últimas 24 horas](#histórico-das-últimas-24-horas) com os mesmos parâmetros de `GET /messages/recent`. O host precisa estar em `MCP_ALLOWED_HOSTS`. As ferramentas do assistente pessoal continuam exigindo a sessão pessoal. O prompt para o Grok está em [`docs/assistente-pessoal.md`](docs/assistente-pessoal.md).
 
 Exemplos prontos para a CLI do HTTPie estão em [`httpie/`](httpie/README.md).
 

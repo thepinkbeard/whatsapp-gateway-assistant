@@ -1,5 +1,6 @@
 mod api;
 mod assistant;
+mod checkin;
 mod config;
 mod error;
 mod history;
@@ -26,6 +27,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::{
     assistant::{AssistantGate, AssistantStore, store_path},
+    checkin::{CheckinGate, CheckinStore, store_path as checkin_store_path},
     config::{InboundWebhook, McpSettings, MediaSettings, PersonalSettings},
     history::{MessageHistory, history_path},
     observer::webhook_http_client,
@@ -41,6 +43,7 @@ pub struct AppState {
     personal: Option<Arc<PersonalSession>>,
     assistant: Option<Arc<AssistantStore>>,
     personal_settings: Option<PersonalSettings>,
+    checkin: Option<CheckinGate>,
     inbound_webhook: Option<InboundWebhook>,
     media: MediaSettings,
     history: Arc<MessageHistory>,
@@ -80,6 +83,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|settings| settings.history)
             .unwrap_or_default(),
     });
+    let checkin_store = Arc::new(CheckinStore::load(checkin_store_path(
+        &config.whatsapp_database_path,
+    ))?);
+    let checkin_gate = CheckinGate {
+        store: checkin_store,
+        webhook: config.checkin.webhook.clone(),
+        ttl: config.checkin.ttl,
+    };
+    if checkin_gate.webhook.is_none() {
+        info!("Check-in webhook is unset; send_checkin_message stays disabled");
+    }
     let transcriber = Arc::new(Transcriber::new(config.transcribe.clone()));
     if !transcriber.settings().enabled {
         info!("Inbound audio transcription is disabled");
@@ -93,6 +107,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &config.whatsapp_database_path,
         config.inbound_webhook.clone(),
         assistant_gate,
+        Some(checkin_gate.clone()),
         Arc::clone(&history),
         Arc::clone(&transcriber),
     )
@@ -157,6 +172,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         personal: personal_session,
         assistant,
         personal_settings: personal_settings.clone(),
+        checkin: Some(checkin_gate),
         inbound_webhook: config.inbound_webhook.clone(),
         media: config.media.clone(),
         history,
@@ -166,9 +182,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/health", get(api::health::health))
         .merge(protected)
         .with_state(state.clone());
-    if personal_settings.is_some() {
-        app = mount_mcp(app, state, mcp_settings);
-    }
+    app = mount_mcp(app, state, mcp_settings);
     let listener = TcpListener::bind(address).await?;
     info!(host = %address.0, port = address.1, "HTTP API started");
     axum::serve(listener, app)
@@ -233,7 +247,7 @@ fn protected_router(personal_enabled: bool, api_key: Arc<str>) -> Router<AppStat
 
 fn mount_mcp(app: Router, state: AppState, mcp: Option<McpSettings>) -> Router {
     let Some(mcp) = mcp else {
-        info!("Personal WhatsApp session enabled without MCP_TOKEN; assistant tools are HTTP only");
+        info!("MCP_TOKEN is unset; MCP tools are disabled");
         return app;
     };
     let token: Arc<str> = Arc::from(mcp.token);

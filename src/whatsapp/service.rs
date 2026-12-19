@@ -109,6 +109,7 @@ impl WhatsAppService {
         database_path: &Path,
         inbound_webhook: Option<InboundWebhook>,
         assistant: Option<crate::assistant::AssistantGate>,
+        checkin: Option<crate::checkin::CheckinGate>,
         history: Arc<MessageHistory>,
         transcriber: Arc<Transcriber>,
     ) -> whatsapp_rust::anyhow::Result<(Self, BotHandle)> {
@@ -229,6 +230,7 @@ impl WhatsAppService {
                 let http = webhook_http.clone();
                 let inbound_webhook = inbound_webhook.clone();
                 let assistant = assistant.clone();
+                let checkin = checkin.clone();
                 let cues = cues_for_messages.clone();
                 let history = Arc::clone(&history_for_messages);
                 let transcriber = Arc::clone(&transcriber);
@@ -242,6 +244,7 @@ impl WhatsAppService {
                         inbound_webhook.as_ref(),
                         &ctx,
                         assistant.as_ref(),
+                        checkin.as_ref(),
                         &history,
                         body,
                     )
@@ -361,6 +364,24 @@ impl WhatsAppService {
             .quoted_or_plain(message.clone(), reply_to.as_deref())
             .await;
         self.send_message(phone, payload, Sent::new("text", message))
+            .await
+    }
+
+    /// Sends plain text to a group JID (`...@g.us`). The session must already
+    /// participate in that group. `reply_to` quotes a remembered inbound
+    /// message from that chat when the id is still in memory.
+    pub async fn send_group_text(
+        &self,
+        group_id: String,
+        message: String,
+        reply_to: Option<String>,
+    ) -> Result<String, AppError> {
+        let group_id = parse_group_id(&group_id)?;
+        self.ensure_participating_group(&group_id).await?;
+        let payload = self
+            .quoted_or_plain(message.clone(), reply_to.as_deref())
+            .await;
+        self.send_group_message(group_id, payload, Sent::new("text", message))
             .await
     }
 
@@ -606,6 +627,51 @@ impl WhatsAppService {
         }
     }
 
+    async fn send_group_message(
+        &self,
+        group_id: String,
+        message: wa::Message,
+        sent: Sent,
+    ) -> Result<String, AppError> {
+        if !self.client.is_connected() {
+            warn!(group_id = %group_id, "WhatsApp group send rejected because it is disconnected");
+            return Err(AppError::WhatsAppNotConnected);
+        }
+        let recipient: Jid = group_id
+            .parse()
+            .map_err(|_| AppError::InvalidRequest("Invalid group id"))?;
+        info!(group_id = %group_id, "WhatsApp group message send requested");
+
+        let message_id = self.client.generate_message_id();
+        track_message(&self.tracked_messages, &message_id, &group_id).await;
+        let send_options = SendOptions::default().with_message_id(message_id.clone());
+        match self
+            .client
+            .send_message_with_options(recipient, message, send_options)
+            .await
+        {
+            Ok(result) => {
+                info!(
+                    message_id = %result.message_id,
+                    group_id = %group_id,
+                    "WhatsApp group message submitted to WhatsApp"
+                );
+                self.remember_group_sent(&result.message_id, &group_id, sent)
+                    .await;
+                Ok(result.message_id)
+            }
+            Err(error) => {
+                self.tracked_messages.write().await.remove(&message_id);
+                error!(group_id = %group_id, error = %error, "WhatsApp group message send failed");
+                if !self.client.is_connected() {
+                    Err(AppError::WhatsAppNotConnected)
+                } else {
+                    Err(AppError::WhatsAppSendFailed)
+                }
+            }
+        }
+    }
+
     /// Keeps what this process sent, so the bot sees its own side of the chat.
     async fn remember_sent(&self, message_id: &str, phone: &str, sent: Sent) {
         let record = NewMessage {
@@ -625,6 +691,25 @@ impl WhatsAppService {
         };
         if let Err(error) = self.history.record(record, chrono::Utc::now()).await {
             warn!(message_id, error = %error, "Sent message was not stored in history");
+        }
+    }
+
+    async fn remember_group_sent(&self, message_id: &str, group_id: &str, sent: Sent) {
+        let record = NewMessage {
+            account: Account::Primary,
+            message_id: message_id.to_owned(),
+            chat_id: group_id.to_owned(),
+            phone: None,
+            is_group: true,
+            from_me: true,
+            sender_name: None,
+            chat_name: None,
+            kind: sent.kind,
+            text: sent.text,
+            at: chrono::Utc::now(),
+        };
+        if let Err(error) = self.history.record(record, chrono::Utc::now()).await {
+            warn!(message_id, error = %error, "Sent group message was not stored in history");
         }
     }
 
@@ -758,15 +843,9 @@ impl ConversationCues {
 }
 
 async fn note_direct_message(cues: &ConversationCues, ctx: &MessageContext) {
-    if ctx.info.source.is_from_me || ctx.info.source.is_group {
+    if ctx.info.source.is_from_me {
         return;
     }
-    let Some(phone) = resolve_sender_phone(ctx).await else {
-        return;
-    };
-    let Ok(phone) = normalize_phone(&phone) else {
-        return;
-    };
     if let Some(text) = message_text(&ctx.message) {
         cues.remember_quote(StoredQuote {
             message_id: ctx.info.id.clone(),
@@ -777,6 +856,15 @@ async fn note_direct_message(cues: &ConversationCues, ctx: &MessageContext) {
         })
         .await;
     }
+    if ctx.info.source.is_group {
+        return;
+    }
+    let Some(phone) = resolve_sender_phone(ctx).await else {
+        return;
+    };
+    let Ok(phone) = normalize_phone(&phone) else {
+        return;
+    };
     cues.begin_typing(Arc::clone(&ctx.client), phone, ctx.info.source.chat.clone())
         .await;
 }

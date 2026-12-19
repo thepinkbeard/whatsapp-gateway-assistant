@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::{
     AppState,
-    api::{assistant, history, messages},
+    api::{assistant, checkin, history, messages},
 };
 
 #[derive(Clone)]
@@ -117,6 +117,34 @@ struct SendContactParams {
     phone: String,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SendGroupParams {
+    /// chat_id do grupo, termina em @g.us.
+    chat_id: String,
+    /// Texto enviado no grupo pelo WhatsApp da Preto no Branco.
+    message: String,
+    /// Id da mensagem recebida que esta resposta cita. Vazio: envia sem citação.
+    #[serde(default)]
+    reply_to: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SendCheckinParams {
+    /// Telefone com DDI. Só os dígitos importam.
+    to: String,
+    /// Texto enviado pelo WhatsApp da Preto no Branco.
+    message: String,
+    /// Id da mensagem recebida que esta resposta cita. Vazio: envia sem citação.
+    #[serde(default)]
+    reply_to: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct CloseCheckinParams {
+    /// Telefone que deixa de desviar as respostas para o webhook de check-in.
+    to: String,
+}
+
 #[tool_router]
 impl GatewayMcp {
     #[tool(
@@ -155,6 +183,63 @@ impl GatewayMcp {
         .await
         {
             Ok(messages) => json_ok(&json!({ "chat": params.chat, "messages": messages })),
+            Err(error) => tool_error(error.to_string()),
+        }
+    }
+
+    #[tool(
+        description = "Envia texto para um grupo pelo WhatsApp da Preto no Branco. chat_id é o JID do grupo (termina em @g.us). reply_to cita uma mensagem recente desse chat quando o id ainda está em memória. Não arma o assistente pessoal nem o check-in."
+    )]
+    async fn send_group_message(
+        &self,
+        Parameters(params): Parameters<SendGroupParams>,
+    ) -> Result<CallToolResult, McpError> {
+        match messages::perform_send_group(
+            &self.state,
+            &params.chat_id,
+            &params.message,
+            params.reply_to.as_deref(),
+        )
+        .await
+        {
+            Ok(message_id) => json_ok(
+                &json!({ "sent": true, "chat_id": params.chat_id, "message_id": message_id }),
+            ),
+            Err(error) => tool_error(error.to_string()),
+        }
+    }
+
+    #[tool(
+        description = "Envia uma mensagem pelo WhatsApp da Preto no Branco e arma o telefone para o check-in. Enquanto o TTL durar, cada resposta direta desse número vai para CHECKIN_WEBHOOK_URL e não para o plantão, então não dispara alarme. Não usa o webhook do assistente pessoal."
+    )]
+    async fn send_checkin_message(
+        &self,
+        Parameters(params): Parameters<SendCheckinParams>,
+    ) -> Result<CallToolResult, McpError> {
+        match checkin::perform_send(
+            &self.state,
+            &params.to,
+            &params.message,
+            params.reply_to.as_deref(),
+        )
+        .await
+        {
+            Ok(message_id) => {
+                json_ok(&json!({ "sent": true, "to": params.to, "message_id": message_id }))
+            }
+            Err(error) => tool_error(error.to_string()),
+        }
+    }
+
+    #[tool(
+        description = "Libera o telefone do check-in. A próxima mensagem direta desse número volta a seguir o plantão, salvo se o assistente pessoal ainda estiver em espera."
+    )]
+    async fn close_checkin_chat(
+        &self,
+        Parameters(params): Parameters<CloseCheckinParams>,
+    ) -> Result<CallToolResult, McpError> {
+        match checkin::perform_close(&self.state, &params.to).await {
+            Ok(closed) => json_ok(&json!({ "closed": closed, "to": params.to })),
             Err(error) => tool_error(error.to_string()),
         }
     }
@@ -278,7 +363,7 @@ fn tool_error(message: impl Into<String>) -> Result<CallToolResult, McpError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{SendContactParams, SendImageParams};
+    use super::{SendCheckinParams, SendContactParams, SendGroupParams, SendImageParams};
     use schemars::schema_for;
     use serde_json::Value;
 
@@ -368,6 +453,58 @@ mod tests {
         assert_eq!(params.to, "5551999999999");
         assert_eq!(params.name, "Ana Silva");
         assert_eq!(params.phone, "+55 51 92636-1529");
+    }
+
+    #[test]
+    fn send_group_schema_exposes_chat_id_message_and_reply_to() {
+        let schema = schema_for!(SendGroupParams);
+        let json = serde_json::to_value(schema).expect("schema json");
+        let properties = json
+            .pointer("/properties")
+            .and_then(Value::as_object)
+            .expect("properties");
+        for key in ["chat_id", "message", "reply_to"] {
+            assert!(
+                properties.contains_key(key),
+                "missing schema property {key}"
+            );
+        }
+        let required = json
+            .pointer("/required")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            required
+                .iter()
+                .any(|value| value.as_str() == Some("chat_id"))
+        );
+        assert!(
+            required
+                .iter()
+                .any(|value| value.as_str() == Some("message"))
+        );
+        assert!(
+            !required
+                .iter()
+                .any(|value| value.as_str() == Some("reply_to"))
+        );
+    }
+
+    #[test]
+    fn send_checkin_schema_exposes_to_message_and_reply_to() {
+        let schema = schema_for!(SendCheckinParams);
+        let json = serde_json::to_value(schema).expect("schema json");
+        let properties = json
+            .pointer("/properties")
+            .and_then(Value::as_object)
+            .expect("properties");
+        for key in ["to", "message", "reply_to"] {
+            assert!(
+                properties.contains_key(key),
+                "missing schema property {key}"
+            );
+        }
     }
 
     #[test]

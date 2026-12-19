@@ -8,8 +8,25 @@ use crate::{
     AppState,
     error::AppError,
     media::{self, MediaKind},
+    observer::parse_group_id,
     whatsapp::service::{DeliveryStatus, normalize_phone},
 };
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MessageDestination {
+    Phone(String),
+    Group(String),
+}
+
+/// Phone numbers keep the current normalization. A `@g.us` JID is a group send.
+pub fn parse_message_destination(to: &str) -> Result<MessageDestination, AppError> {
+    let to = to.trim();
+    if to.contains('@') {
+        parse_group_id(to).map(MessageDestination::Group)
+    } else {
+        normalize_phone(to).map(MessageDestination::Phone)
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct MessageRequest {
@@ -92,19 +109,45 @@ pub async fn send_message(
     let request = request
         .map_err(|_| AppError::InvalidRequest("Invalid JSON body"))?
         .0;
-    let phone = normalize_phone(&request.to)?;
     if request.message.trim().is_empty() {
         return Err(AppError::InvalidRequest("Message must not be empty"));
     }
 
-    let message_id = state
-        .whatsapp
-        .send_text(phone, request.message, request.reply_to)
-        .await?;
+    let message_id = match parse_message_destination(&request.to)? {
+        MessageDestination::Phone(phone) => {
+            state
+                .whatsapp
+                .send_text(phone, request.message, request.reply_to)
+                .await?
+        }
+        MessageDestination::Group(group_id) => {
+            state
+                .whatsapp
+                .send_group_text(group_id, request.message, request.reply_to)
+                .await?
+        }
+    };
     Ok(Json(MessageResponse {
         success: true,
         message_id,
     }))
+}
+
+/// Shared by MCP `send_group_message`.
+pub async fn perform_send_group(
+    state: &AppState,
+    chat_id: &str,
+    message: &str,
+    reply_to: Option<&str>,
+) -> Result<String, AppError> {
+    let group_id = parse_group_id(chat_id)?;
+    if message.trim().is_empty() {
+        return Err(AppError::InvalidRequest("Message must not be empty"));
+    }
+    state
+        .whatsapp
+        .send_group_text(group_id, message.to_owned(), reply_to.map(str::to_owned))
+        .await
 }
 
 pub async fn send_buttons_message(
@@ -361,8 +404,9 @@ mod tests {
     use tower::ServiceExt;
 
     use super::{
-        ButtonRequest, ContactCardRequest, ImageMessageRequest, MessageRequest, contact_card_args,
-        delivery_status_response, validate_buttons, validate_contact_name, validate_copy_code,
+        ButtonRequest, ContactCardRequest, ImageMessageRequest, MessageDestination, MessageRequest,
+        contact_card_args, delivery_status_response, parse_message_destination, validate_buttons,
+        validate_contact_name, validate_copy_code,
     };
     use crate::{
         error::AppError,
@@ -540,6 +584,20 @@ mod tests {
     fn normalized_phone_is_accepted() {
         let phone = normalize_phone("+55 (51) 99999-9999");
         assert!(matches!(phone.as_deref(), Ok("555199999999")));
+    }
+
+    #[test]
+    fn send_destination_keeps_phones_and_accepts_group_jids() {
+        assert_eq!(
+            parse_message_destination("+55 (51) 99999-9999").unwrap(),
+            MessageDestination::Phone("555199999999".to_owned())
+        );
+        assert_eq!(
+            parse_message_destination(" 120363021033254949@g.us ").unwrap(),
+            MessageDestination::Group("120363021033254949@g.us".to_owned())
+        );
+        assert!(parse_message_destination("5551999999999@s.whatsapp.net").is_err());
+        assert!(parse_message_destination("not-a-jid").is_err());
     }
 
     #[test]

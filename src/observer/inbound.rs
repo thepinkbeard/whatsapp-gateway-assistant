@@ -2,15 +2,25 @@ use chrono::{DateTime, Utc};
 use reqwest::Client;
 use serde::Serialize;
 use tracing::{info, warn};
-use whatsapp_rust::prelude::wa::Message as WaMessage;
-use whatsapp_rust::prelude::{MessageContext, MessageExt};
+use whatsapp_rust::prelude::wa::{ContextInfo, Message as WaMessage};
+use whatsapp_rust::prelude::{Jid, MessageContext, MessageExt};
 
 use super::{inbound_text, webhook::resolve_sender_phone};
 use crate::{
     assistant::{AssistantGate, HistoryMessage, spawn_webhook, to_chrono},
+    checkin::{self, CheckinGate},
     config::InboundWebhook,
     history::{Account, MessageHistory, quoted_sender_phone},
+    whatsapp::service::normalize_phone,
 };
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct QuotedMessagePayload {
+    pub message_id: String,
+    pub sender_id: Option<String>,
+    pub sender_phone: Option<String>,
+    pub text: Option<String>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct InboundMessagePayload {
@@ -23,6 +33,9 @@ pub struct InboundMessagePayload {
     pub sender_name: String,
     pub text: String,
     pub timestamp: String,
+    pub mentioned_me: bool,
+    pub mentioned_jids: Vec<String>,
+    pub quote: Option<QuotedMessagePayload>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -36,6 +49,35 @@ pub fn build_inbound_payload(
     text: String,
     timestamp: String,
 ) -> InboundMessagePayload {
+    build_inbound_payload_with_context(
+        message_id,
+        is_group,
+        chat_id,
+        sender_id,
+        sender_phone,
+        sender_name,
+        text,
+        timestamp,
+        false,
+        Vec::new(),
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_inbound_payload_with_context(
+    message_id: String,
+    is_group: bool,
+    chat_id: String,
+    sender_id: String,
+    sender_phone: Option<String>,
+    sender_name: String,
+    text: String,
+    timestamp: String,
+    mentioned_me: bool,
+    mentioned_jids: Vec<String>,
+    quote: Option<QuotedMessagePayload>,
+) -> InboundMessagePayload {
     InboundMessagePayload {
         event: "inbound_message",
         message_id,
@@ -46,6 +88,9 @@ pub fn build_inbound_payload(
         sender_name,
         text,
         timestamp,
+        mentioned_me,
+        mentioned_jids,
+        quote,
     }
 }
 
@@ -189,6 +234,29 @@ pub fn should_divert(is_group: bool, pending: bool) -> bool {
     !is_group && pending
 }
 
+/// Check-in wins over the personal assistant so an armed check-in reply never
+/// reaches the on-call webhook. Groups stay on the plantão path.
+pub fn inbound_route(
+    is_group: bool,
+    checkin_pending: bool,
+    assistant_pending: bool,
+) -> InboundRoute {
+    if !is_group && checkin_pending {
+        InboundRoute::Checkin
+    } else if should_divert(is_group, assistant_pending) {
+        InboundRoute::Assistant
+    } else {
+        InboundRoute::OnCall
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InboundRoute {
+    Checkin,
+    Assistant,
+    OnCall,
+}
+
 pub fn synthetic_oncall_message(
     phone: &str,
     sender_name: &str,
@@ -218,15 +286,23 @@ pub struct AssistantReplyPayload {
     pub personal_messages: Vec<HistoryMessage>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct CheckinReplyPayload {
+    pub event: &'static str,
+    pub message: InboundMessagePayload,
+    pub pending_phone: String,
+}
+
 pub async fn dispatch_inbound(
     http: &Client,
     webhook: Option<&InboundWebhook>,
     ctx: &MessageContext,
     assistant: Option<&AssistantGate>,
+    checkin: Option<&CheckinGate>,
     history: &MessageHistory,
     text: Option<String>,
 ) {
-    if webhook.is_none() && assistant.is_none() {
+    if webhook.is_none() && assistant.is_none() && checkin.is_none() {
         log_inbound_discard(ctx, "unconfigured", None);
         return;
     }
@@ -245,7 +321,10 @@ pub async fn dispatch_inbound(
         None if ctx.info.source.is_group => None,
         None => quoted_sender_phone(history, Account::Primary, ctx, true).await,
     };
-    let payload = build_inbound_payload(
+    let mentioned_jids = mentioned_jids(&ctx.message);
+    let mentioned_me = mentioned_account(ctx, &mentioned_jids).await;
+    let quote = quoted_context(ctx, history).await;
+    let payload = build_inbound_payload_with_context(
         ctx.info.id.clone(),
         ctx.info.source.is_group,
         ctx.info.source.chat.to_string(),
@@ -254,7 +333,45 @@ pub async fn dispatch_inbound(
         ctx.info.push_name.clone(),
         text,
         ctx.info.timestamp.to_rfc3339(),
+        mentioned_me,
+        mentioned_jids,
+        quote,
     );
+    if !payload.is_group
+        && let Some(phone) = payload.sender_phone.clone()
+    {
+        let checkin_pending = match checkin {
+            Some(checkin) => match checkin.store.is_pending(&phone, Utc::now()).await {
+                Ok(pending) => pending,
+                Err(error) => {
+                    warn!(error = %error, "Check-in pending check failed");
+                    false
+                }
+            },
+            None => false,
+        };
+        if inbound_route(payload.is_group, checkin_pending, false) == InboundRoute::Checkin {
+            if let Some(webhook) = checkin.and_then(|gate| gate.webhook.clone()) {
+                let message_id = payload.message_id.clone();
+                checkin::spawn_webhook(
+                    http.clone(),
+                    webhook,
+                    CheckinReplyPayload {
+                        event: "checkin_reply",
+                        message: payload,
+                        pending_phone: phone,
+                    },
+                    message_id,
+                );
+            } else {
+                warn!(
+                    message_id = %payload.message_id,
+                    "Check-in reply was kept off the on-call webhook because the check-in webhook is unset"
+                );
+            }
+            return;
+        }
+    }
     if !payload.is_group
         && let Some(assistant) = assistant
         && let Some(phone) = payload.sender_phone.as_deref()
@@ -396,7 +513,142 @@ pub(crate) fn quoted_stanza_id(message: &WaMessage) -> Option<String> {
         .or_else(|| from!(buttons_response_message))
         .or_else(|| from!(extended_text_message))
         .or_else(|| from!(template_button_reply_message))
+        .or_else(|| from!(image_message))
+        .or_else(|| from!(video_message))
+        .or_else(|| from!(audio_message))
+        .or_else(|| from!(document_message))
+        .or_else(|| from!(sticker_message))
         .map(str::to_owned)
+}
+
+fn message_context_info(message: &WaMessage) -> Option<&ContextInfo> {
+    let message = unwrap_inbound_message(message);
+    macro_rules! from {
+        ($field:ident) => {
+            message
+                .$field
+                .as_option()
+                .and_then(|inner| inner.context_info.as_option())
+        };
+    }
+    from!(interactive_response_message)
+        .or_else(|| from!(buttons_response_message))
+        .or_else(|| from!(extended_text_message))
+        .or_else(|| from!(template_button_reply_message))
+        .or_else(|| from!(image_message))
+        .or_else(|| from!(video_message))
+        .or_else(|| from!(audio_message))
+        .or_else(|| from!(document_message))
+        .or_else(|| from!(sticker_message))
+}
+
+pub fn mentioned_jids(message: &WaMessage) -> Vec<String> {
+    message_context_info(message)
+        .map(|context| {
+            context
+                .mentioned_jid
+                .iter()
+                .map(|jid| jid.trim().to_owned())
+                .filter(|jid| !jid.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn jid_matches_account(mentioned: &str, own_pn: Option<&Jid>, own_lid: Option<&Jid>) -> bool {
+    let Ok(mentioned) = mentioned.trim().parse::<Jid>() else {
+        return false;
+    };
+    own_pn.is_some_and(|own| same_account_jid(&mentioned, own))
+        || own_lid.is_some_and(|own| same_account_jid(&mentioned, own))
+}
+
+fn same_account_jid(left: &Jid, right: &Jid) -> bool {
+    left.user == right.user
+        && ((left.is_pn() && right.is_pn()) || (left.is_lid() && right.is_lid()))
+}
+
+async fn mentioned_account(ctx: &MessageContext, mentioned: &[String]) -> bool {
+    let own_pn = ctx.client.pn();
+    let own_lid = ctx.client.lid();
+    for jid in mentioned {
+        if jid_matches_account(jid, own_pn.as_ref(), own_lid.as_ref()) {
+            return true;
+        }
+        let Ok(parsed) = jid.parse::<Jid>() else {
+            continue;
+        };
+        if parsed.is_lid()
+            && let Ok(Some(entry)) = ctx.client.get_lid_pn_entry(&parsed).await
+            && own_pn
+                .as_ref()
+                .is_some_and(|own| own.user == entry.phone_number)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+async fn quoted_context(
+    ctx: &MessageContext,
+    history: &MessageHistory,
+) -> Option<QuotedMessagePayload> {
+    let context = message_context_info(&ctx.message)?;
+    let message_id = context
+        .stanza_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())?
+        .to_owned();
+    let sender_id = context
+        .participant
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned);
+    let mut text = context.quoted_message.as_option().and_then(message_text);
+    let stored = history
+        .message_by_id(Account::Primary, &message_id, Utc::now())
+        .await
+        .ok()
+        .flatten();
+    if text.is_none() {
+        text = stored.as_ref().map(|message| message.text.clone());
+    }
+    let mut sender_phone = sender_id.as_deref().and_then(phone_from_quoted_jid);
+    if sender_phone.is_none()
+        && let Some(sender) = sender_id.as_deref()
+        && let Ok(jid) = sender.parse::<Jid>()
+        && jid.is_lid()
+        && let Ok(Some(entry)) = ctx.client.get_lid_pn_entry(&jid).await
+    {
+        sender_phone = normalize_phone(&entry.phone_number).ok();
+    }
+    if sender_phone.is_none() {
+        sender_phone = stored.as_ref().and_then(|message| {
+            if message.from_me {
+                None
+            } else {
+                message.phone.clone()
+            }
+        });
+    }
+    Some(QuotedMessagePayload {
+        message_id,
+        sender_id,
+        sender_phone,
+        text,
+    })
+}
+
+fn phone_from_quoted_jid(value: &str) -> Option<String> {
+    let jid: Jid = value.parse().ok()?;
+    if jid.is_pn() {
+        normalize_phone(&jid.user).ok()
+    } else {
+        None
+    }
 }
 
 fn reply_from_params(params: &str) -> Option<String> {
@@ -464,9 +716,11 @@ mod tests {
     use whatsapp_rust::prelude::{MessageExt, MessageField};
 
     use super::{
-        build_inbound_payload, button_reply_text, message_shape, message_text, quoted_stanza_id,
-        should_divert, synthetic_oncall_message, unwrap_inbound_message,
+        InboundRoute, QuotedMessagePayload, build_inbound_payload, button_reply_text,
+        inbound_route, jid_matches_account, mentioned_jids, message_shape, message_text,
+        quoted_stanza_id, should_divert, synthetic_oncall_message, unwrap_inbound_message,
     };
+    use crate::whatsapp::client::Jid;
 
     fn conversation(text: &str) -> whatsapp_rust::prelude::wa::Message {
         whatsapp_rust::prelude::wa::Message {
@@ -491,6 +745,15 @@ mod tests {
         assert!(should_divert(false, true));
         assert!(!should_divert(false, false));
         assert!(!should_divert(true, true));
+    }
+
+    #[test]
+    fn checkin_pending_keeps_direct_replies_off_the_on_call_path() {
+        assert_eq!(inbound_route(false, true, false), InboundRoute::Checkin);
+        assert_eq!(inbound_route(false, true, true), InboundRoute::Checkin);
+        assert_eq!(inbound_route(false, false, true), InboundRoute::Assistant);
+        assert_eq!(inbound_route(false, false, false), InboundRoute::OnCall);
+        assert_eq!(inbound_route(true, true, true), InboundRoute::OnCall);
     }
 
     #[test]
@@ -700,6 +963,9 @@ mod tests {
         assert_eq!(json["sender_phone"], "5551888888888");
         assert_eq!(json["sender_name"], "Ana");
         assert_eq!(json["text"], "preciso falar");
+        assert_eq!(json["mentioned_me"], false);
+        assert_eq!(json["mentioned_jids"], serde_json::json!([]));
+        assert_eq!(json["quote"], serde_json::Value::Null);
         assert!(
             json["message_id"]
                 .as_str()
@@ -732,9 +998,78 @@ mod tests {
                 "sender_phone": "5551888888888",
                 "sender_name": "Carlos",
                 "text": "preciso de ajuda",
-                "timestamp": "2026-09-02T11:00:00+00:00"
+                "timestamp": "2026-09-02T11:00:00+00:00",
+                "mentioned_me": false,
+                "mentioned_jids": [],
+                "quote": null
             })
         );
+    }
+
+    #[test]
+    fn serializes_group_mentions_and_quoted_context() {
+        let payload = super::build_inbound_payload_with_context(
+            "3EB0TEST".to_owned(),
+            true,
+            "120363021033254949@g.us".to_owned(),
+            "140535792717872:80@lid".to_owned(),
+            Some("5551999999999".to_owned()),
+            "Ana".to_owned(),
+            "@PnB o servidor caiu".to_owned(),
+            "2026-09-02T11:00:00+00:00".to_owned(),
+            true,
+            vec!["5551888888888@s.whatsapp.net".to_owned()],
+            Some(QuotedMessagePayload {
+                message_id: "3EB0QUOTE".to_owned(),
+                sender_id: Some("5551888888888@s.whatsapp.net".to_owned()),
+                sender_phone: Some("5551888888888".to_owned()),
+                text: Some("alguém viu o alerta?".to_owned()),
+            }),
+        );
+        let json = serde_json::to_value(&payload).expect("json");
+        assert_eq!(json["mentioned_me"], true);
+        assert_eq!(
+            json["mentioned_jids"],
+            serde_json::json!(["5551888888888@s.whatsapp.net"])
+        );
+        assert_eq!(json["quote"]["message_id"], "3EB0QUOTE");
+        assert_eq!(json["quote"]["text"], "alguém viu o alerta?");
+    }
+
+    #[test]
+    fn mentioned_jids_come_from_extended_text_context() {
+        let message = whatsapp_rust::prelude::wa::Message {
+            extended_text_message: MessageField::some(ExtendedTextMessage {
+                text: Some("@PnB caiu".to_owned()),
+                context_info: MessageField::some(whatsapp_rust::prelude::wa::ContextInfo {
+                    mentioned_jid: vec!["5551888888888@s.whatsapp.net".to_owned()],
+                    stanza_id: Some("3EB0QUOTE".to_owned()),
+                    participant: Some("5551999999999@s.whatsapp.net".to_owned()),
+                    quoted_message: MessageField::some(conversation("alerta")),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            mentioned_jids(&message),
+            vec!["5551888888888@s.whatsapp.net".to_owned()]
+        );
+        assert_eq!(quoted_stanza_id(&message).as_deref(), Some("3EB0QUOTE"));
+        let own = Jid::pn("5551888888888");
+        assert!(jid_matches_account(
+            "5551888888888@s.whatsapp.net",
+            Some(&own),
+            None
+        ));
+        assert!(!jid_matches_account(
+            "5551999999999@s.whatsapp.net",
+            Some(&own),
+            None
+        ));
+        let lid = Jid::lid("140535792717872");
+        assert!(jid_matches_account("140535792717872@lid", None, Some(&lid)));
     }
 
     #[test]
