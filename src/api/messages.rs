@@ -330,20 +330,37 @@ pub async fn perform_send_image(
     caption: Option<String>,
     reply_to: Option<&str>,
 ) -> Result<String, AppError> {
-    let phone = normalize_phone(to)?;
+    let destination = parse_message_destination(to)?;
     let caption = media::validate_caption(caption)?;
     let url = media::validate_media_url(url, &state.media)?;
     let image = media::download_media(&state.http, url, &state.media, MediaKind::Image).await?;
-    state
-        .whatsapp
-        .send_image(
-            phone,
-            image.bytes,
-            caption,
-            Some(image.content_type),
-            reply_to.map(str::to_owned),
-        )
-        .await
+    let reply_to = reply_to.map(str::to_owned);
+    match destination {
+        MessageDestination::Phone(phone) => {
+            state
+                .whatsapp
+                .send_image(
+                    phone,
+                    image.bytes,
+                    caption,
+                    Some(image.content_type),
+                    reply_to,
+                )
+                .await
+        }
+        MessageDestination::Group(group_id) => {
+            state
+                .whatsapp
+                .send_group_image(
+                    group_id,
+                    image.bytes,
+                    caption,
+                    Some(image.content_type),
+                    reply_to,
+                )
+                .await
+        }
+    }
 }
 
 fn validate_buttons(buttons: &[ButtonRequest]) -> Result<(), AppError> {
@@ -437,6 +454,39 @@ mod tests {
         .unwrap();
         assert!(request.caption.is_none());
         assert!(request.reply_to.is_none());
+    }
+
+    #[test]
+    fn image_request_accepts_group_jid() {
+        let request: ImageMessageRequest = serde_json::from_str(
+            r#"{
+                "to": "120363021033254949@g.us",
+                "url": "https://ha.example.com/snap.jpg",
+                "caption": "Pessoa na garagem",
+                "reply_to": "3EB0ABC"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(request.to, "120363021033254949@g.us");
+        assert_eq!(
+            parse_message_destination(&request.to).unwrap(),
+            MessageDestination::Group("120363021033254949@g.us".to_owned())
+        );
+        assert_eq!(request.caption.as_deref(), Some("Pessoa na garagem"));
+        assert_eq!(request.reply_to.as_deref(), Some("3EB0ABC"));
+    }
+
+    #[test]
+    fn image_destination_routes_phone_and_group_jid() {
+        assert_eq!(
+            parse_message_destination("5551999999999").unwrap(),
+            MessageDestination::Phone("555199999999".to_owned())
+        );
+        assert_eq!(
+            parse_message_destination("120363021033254949@g.us").unwrap(),
+            MessageDestination::Group("120363021033254949@g.us".to_owned())
+        );
+        assert!(parse_message_destination("5551999999999@s.whatsapp.net").is_err());
     }
 
     #[test]

@@ -531,8 +531,61 @@ impl WhatsAppService {
         reply_to: Option<String>,
     ) -> Result<String, AppError> {
         let masked_phone = mask_phone(&phone);
+        let (message, sent) = self
+            .uploaded_image_message(
+                image,
+                caption,
+                mimetype,
+                reply_to,
+                ImageUploadTarget::Phone(&masked_phone),
+            )
+            .await?;
+        self.send_message(phone, message, sent).await
+    }
+
+    /// Encrypts and uploads an image, then sends it to a group JID (`...@g.us`).
+    /// The session must already participate in that group. `caption` and
+    /// `reply_to` are optional; a group quote uses the original author without
+    /// the device suffix, same as [`Self::send_group_text`].
+    pub async fn send_group_image(
+        &self,
+        group_id: String,
+        image: Vec<u8>,
+        caption: Option<String>,
+        mimetype: Option<String>,
+        reply_to: Option<String>,
+    ) -> Result<String, AppError> {
+        let group_id = parse_group_id(&group_id)?;
+        self.ensure_participating_group(&group_id).await?;
+        let (message, sent) = self
+            .uploaded_image_message(
+                image,
+                caption,
+                mimetype,
+                reply_to,
+                ImageUploadTarget::Group(&group_id),
+            )
+            .await?;
+        self.send_group_message(group_id, message, sent).await
+    }
+
+    async fn uploaded_image_message(
+        &self,
+        image: Vec<u8>,
+        caption: Option<String>,
+        mimetype: Option<String>,
+        reply_to: Option<String>,
+        target: ImageUploadTarget<'_>,
+    ) -> Result<(wa::Message, Sent), AppError> {
         if !self.client.is_connected() {
-            warn!(phone = %masked_phone, "WhatsApp image rejected because it is disconnected");
+            match target {
+                ImageUploadTarget::Phone(phone) => {
+                    warn!(phone = %phone, "WhatsApp image rejected because it is disconnected");
+                }
+                ImageUploadTarget::Group(group_id) => {
+                    warn!(group_id = %group_id, "WhatsApp image rejected because it is disconnected");
+                }
+            }
             return Err(AppError::WhatsAppNotConnected);
         }
         let size = image.len();
@@ -545,10 +598,24 @@ impl WhatsAppService {
             )
             .await
             .map_err(|error| {
-                error!(phone = %masked_phone, size, error = %error, "WhatsApp image upload failed");
+                match target {
+                    ImageUploadTarget::Phone(phone) => {
+                        error!(phone = %phone, size, error = %error, "WhatsApp image upload failed");
+                    }
+                    ImageUploadTarget::Group(group_id) => {
+                        error!(group_id = %group_id, size, error = %error, "WhatsApp image upload failed");
+                    }
+                }
                 AppError::WhatsAppSendFailed
             })?;
-        info!(phone = %masked_phone, size, "WhatsApp image uploaded");
+        match target {
+            ImageUploadTarget::Phone(phone) => {
+                info!(phone = %phone, size, "WhatsApp image uploaded");
+            }
+            ImageUploadTarget::Group(group_id) => {
+                info!(group_id = %group_id, size, "WhatsApp image uploaded");
+            }
+        }
         let context_info = self.quote_context(reply_to.as_deref()).await;
         let sent = Sent::new(
             "image",
@@ -563,7 +630,7 @@ impl WhatsAppService {
                 ..Default::default()
             },
         );
-        self.send_message(phone, message, sent).await
+        Ok((message, sent))
     }
 
     async fn send_message(
@@ -744,6 +811,13 @@ impl WhatsAppService {
             }
         }
     }
+}
+
+/// Where an image upload is going, for logs only.
+#[derive(Clone, Copy)]
+enum ImageUploadTarget<'a> {
+    Phone(&'a str),
+    Group(&'a str),
 }
 
 /// What a sent message looks like in the history.
@@ -1219,7 +1293,7 @@ mod tests {
         DeliveryStatus, StoredQuote, TRACKED_MESSAGE_TTL, TrackedMessage, TrackedMessages,
         advance_status, bold_copy_code, canonical_wa_user, contact_card_message, contact_vcard,
         delivery_status, message_replying_to, normalize_phone, note_delivery_status,
-        quick_reply_message, status_from_receipt, track_message,
+        quick_reply_message, quote_context_info, status_from_receipt, track_message,
     };
     use crate::whatsapp::client::Jid;
     use whatsapp_rust::prelude::*;
@@ -1374,6 +1448,77 @@ mod tests {
             context.mentioned_jid.is_empty(),
             "the reply itself must not re-mention the quoted JIDs"
         );
+    }
+
+    fn image_quoting(quote: &StoredQuote, caption: &str) -> wa::Message {
+        let context = quote_context_info(quote).expect("quote");
+        wa::Message {
+            image_message: whatsapp_rust::prelude::MessageField::some(wa::message::ImageMessage {
+                caption: Some(caption.to_owned()),
+                context_info: whatsapp_rust::prelude::MessageField::some(context),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn image_quote_context_of(message: &wa::Message) -> &wa::ContextInfo {
+        message
+            .image_message
+            .as_option()
+            .expect("image")
+            .context_info
+            .as_option()
+            .expect("context")
+    }
+
+    #[test]
+    fn group_image_quote_uses_lid_sender_without_device() {
+        let group = "120363045092521730@g.us";
+        let quoted = image_quoting(
+            &stored_quote(
+                "256706739212426:12@lid",
+                group,
+                wa::Message::text("o servidor caiu"),
+            ),
+            "Recebido",
+        );
+        let context = image_quote_context_of(&quoted);
+        assert_eq!(context.participant.as_deref(), Some("256706739212426@lid"));
+        assert_ne!(context.participant.as_deref(), Some(group));
+        assert_eq!(context.remote_jid, None);
+        let preview = context
+            .quoted_message
+            .as_option()
+            .and_then(|message| message.text_content());
+        assert_eq!(preview, Some("o servidor caiu"));
+        assert_eq!(
+            quoted
+                .image_message
+                .as_option()
+                .and_then(|image| image.caption.as_deref()),
+            Some("Recebido")
+        );
+    }
+
+    #[test]
+    fn group_image_quote_uses_pn_sender_without_device() {
+        let group = "120363045092521730@g.us";
+        let quoted = image_quoting(
+            &stored_quote(
+                "5551999999999:28@s.whatsapp.net",
+                group,
+                wa::Message::text("o servidor caiu"),
+            ),
+            "Recebido",
+        );
+        let context = image_quote_context_of(&quoted);
+        assert_eq!(
+            context.participant.as_deref(),
+            Some("5551999999999@s.whatsapp.net")
+        );
+        assert_ne!(context.participant.as_deref(), Some(group));
+        assert_eq!(context.remote_jid, None);
     }
 
     #[test]

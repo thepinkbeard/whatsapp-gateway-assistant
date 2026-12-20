@@ -95,7 +95,7 @@ struct RecentChatsParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct SendImageParams {
-    /// Telefone com DDI. Só os dígitos importam.
+    /// Telefone com DDI, ou JID de grupo terminado em @g.us. No telefone, só os dígitos importam.
     to: String,
     /// URL HTTPS da imagem em um host de MEDIA_ALLOWED_HOSTS. Baixada na hora do envio.
     url: String,
@@ -267,7 +267,7 @@ impl GatewayMcp {
     }
 
     #[tool(
-        description = "Baixa uma imagem por HTTPS (host em MEDIA_ALLOWED_HOSTS) e envia pelo WhatsApp da Preto no Branco. Use para snapshots com URL temporária. caption e reply_to são opcionais."
+        description = "Baixa uma imagem por HTTPS (host em MEDIA_ALLOWED_HOSTS) e envia pelo WhatsApp da Preto no Branco. to aceita telefone com DDI ou JID terminado em @g.us. Use para snapshots com URL temporária. caption e reply_to são opcionais."
     )]
     async fn send_image(
         &self,
@@ -398,6 +398,19 @@ mod tests {
                 .iter()
                 .any(|value| value.as_str() == Some("reply_to"))
         );
+        let to_description = properties
+            .get("to")
+            .and_then(|value| value.get("description"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(
+            to_description.contains("@g.us"),
+            "send_image to must mention group JIDs: {to_description}"
+        );
+        assert!(
+            to_description.contains("DDI") || to_description.to_lowercase().contains("telefone"),
+            "send_image to must mention phone numbers: {to_description}"
+        );
     }
 
     #[test]
@@ -409,6 +422,13 @@ mod tests {
         .unwrap();
         assert!(params.caption.is_none());
         assert!(params.reply_to.is_none());
+
+        let group: SendImageParams = serde_json::from_value(serde_json::json!({
+            "to": "120363021033254949@g.us",
+            "url": "https://ha.example.com/snap.jpg"
+        }))
+        .unwrap();
+        assert_eq!(group.to, "120363021033254949@g.us");
     }
 
     #[test]

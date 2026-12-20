@@ -27,7 +27,7 @@ Na raiz do repo:
 ./httpie/delete-group-observers.sh
 ./httpie/post-message.sh
 ./httpie/post-message-code.sh
-./httpie/post-message-image.sh          # usa PHONE, IMAGE_URL, CAPTION opcional
+./httpie/post-message-image.sh          # usa TO ou PHONE, IMAGE_URL, CAPTION opcional
 ./httpie/get-messages-recent.sh        # usa PHONE; ACCOUNT e LIMIT opcionais
 ./httpie/get-messages-chats.sh         # ACCOUNT, LIMIT e CHAT_QUERY opcionais
 ./httpie/get-whatsapp-personal-status.sh
