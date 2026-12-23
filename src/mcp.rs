@@ -44,6 +44,17 @@ impl GatewayMcp {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct SendMessageParams {
+    /// Telefone com DDI. Só os dígitos importam.
+    to: String,
+    /// Texto enviado em conversa direta pela sessão principal do WhatsApp.
+    message: String,
+    /// Id da mensagem recebida que esta resposta cita. Vazio: envia sem citação.
+    #[serde(default)]
+    reply_to: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct SendAssistantParams {
     /// Telefone com DDI. Só os dígitos importam.
     to: String,
@@ -183,6 +194,28 @@ impl GatewayMcp {
         .await
         {
             Ok(messages) => json_ok(&json!({ "chat": params.chat, "messages": messages })),
+            Err(error) => tool_error(error.to_string()),
+        }
+    }
+
+    #[tool(
+        description = "Envia texto em conversa direta pela sessão principal do WhatsApp. to é o telefone com DDI; só os dígitos importam. reply_to cita uma mensagem recente desse chat quando o id ainda está em memória. Não exige sessão pessoal nem webhook de check-in, e não arma espera."
+    )]
+    async fn send_message(
+        &self,
+        Parameters(params): Parameters<SendMessageParams>,
+    ) -> Result<CallToolResult, McpError> {
+        match messages::perform_send_text(
+            &self.state,
+            &params.to,
+            &params.message,
+            params.reply_to.as_deref(),
+        )
+        .await
+        {
+            Ok(message_id) => {
+                json_ok(&json!({ "sent": true, "to": params.to, "message_id": message_id }))
+            }
             Err(error) => tool_error(error.to_string()),
         }
     }
@@ -363,7 +396,9 @@ fn tool_error(message: impl Into<String>) -> Result<CallToolResult, McpError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{SendCheckinParams, SendContactParams, SendGroupParams, SendImageParams};
+    use super::{
+        SendCheckinParams, SendContactParams, SendGroupParams, SendImageParams, SendMessageParams,
+    };
     use schemars::schema_for;
     use serde_json::Value;
 
@@ -509,6 +544,76 @@ mod tests {
                 .iter()
                 .any(|value| value.as_str() == Some("reply_to"))
         );
+    }
+
+    #[test]
+    fn send_message_schema_exposes_to_message_and_reply_to() {
+        let schema = schema_for!(SendMessageParams);
+        let json = serde_json::to_value(schema).expect("schema json");
+        let properties = json
+            .pointer("/properties")
+            .and_then(Value::as_object)
+            .expect("properties");
+        for key in ["to", "message", "reply_to"] {
+            assert!(
+                properties.contains_key(key),
+                "missing schema property {key}"
+            );
+        }
+        let required = json
+            .pointer("/required")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert!(required.iter().any(|value| value.as_str() == Some("to")));
+        assert!(
+            required
+                .iter()
+                .any(|value| value.as_str() == Some("message"))
+        );
+        assert!(
+            !required
+                .iter()
+                .any(|value| value.as_str() == Some("reply_to"))
+        );
+        let blob = json.to_string();
+        assert!(
+            !blob.contains("Preto no Branco") && !blob.to_lowercase().contains("plantão"),
+            "send_message schema must stay generic: {blob}"
+        );
+        let to_description = properties
+            .get("to")
+            .and_then(|value| value.get("description"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(
+            to_description.contains("DDI") || to_description.to_lowercase().contains("telefone"),
+            "send_message to must mention phone numbers: {to_description}"
+        );
+        assert!(
+            !to_description.contains("@g.us"),
+            "send_message is 1:1 and must not accept group JIDs: {to_description}"
+        );
+    }
+
+    #[test]
+    fn send_message_params_deserialize_optional_reply_to() {
+        let params: SendMessageParams = serde_json::from_value(serde_json::json!({
+            "to": "5551999999999",
+            "message": "Olá"
+        }))
+        .unwrap();
+        assert_eq!(params.to, "5551999999999");
+        assert_eq!(params.message, "Olá");
+        assert!(params.reply_to.is_none());
+
+        let quoted: SendMessageParams = serde_json::from_value(serde_json::json!({
+            "to": "+55 51 99999-9999",
+            "message": "Recebi",
+            "reply_to": "3EB0ABC"
+        }))
+        .unwrap();
+        assert_eq!(quoted.reply_to.as_deref(), Some("3EB0ABC"));
     }
 
     #[test]
