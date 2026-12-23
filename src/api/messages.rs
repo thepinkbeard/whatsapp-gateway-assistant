@@ -133,6 +133,31 @@ pub async fn send_message(
     }))
 }
 
+/// Shared by MCP `send_message`. Sends 1:1 text on the primary WhatsApp
+/// session. Does not arm assistant, check-in, or on-call wait state.
+pub async fn perform_send_text(
+    state: &AppState,
+    to: &str,
+    message: &str,
+    reply_to: Option<&str>,
+) -> Result<String, AppError> {
+    let phone = send_text_args(to, message)?;
+    state
+        .whatsapp
+        .send_text(phone, message.to_owned(), reply_to.map(str::to_owned))
+        .await
+}
+
+/// Phone and message checks for [`perform_send_text`]. They run before
+/// `WhatsAppService::send_text`, so a bad 1:1 send never reaches the client.
+fn send_text_args(to: &str, message: &str) -> Result<String, AppError> {
+    let phone = normalize_phone(to)?;
+    if message.trim().is_empty() {
+        return Err(AppError::InvalidRequest("Message must not be empty"));
+    }
+    Ok(phone)
+}
+
 /// Shared by MCP `send_group_message`.
 pub async fn perform_send_group(
     state: &AppState,
@@ -422,8 +447,8 @@ mod tests {
 
     use super::{
         ButtonRequest, ContactCardRequest, ImageMessageRequest, MessageDestination, MessageRequest,
-        contact_card_args, delivery_status_response, parse_message_destination, validate_buttons,
-        validate_contact_name, validate_copy_code,
+        contact_card_args, delivery_status_response, parse_message_destination, send_text_args,
+        validate_buttons, validate_contact_name, validate_copy_code,
     };
     use crate::{
         error::AppError,
@@ -587,6 +612,26 @@ mod tests {
         assert_eq!(
             known_body.as_ref(),
             br#"{"message_id":"3EB0","status":"read"}"#
+        );
+    }
+
+    #[test]
+    fn perform_send_text_rejects_invalid_phone_group_jid_and_empty_message() {
+        assert!(matches!(
+            send_text_args("nope", "Olá"),
+            Err(AppError::InvalidRequest("Invalid phone number"))
+        ));
+        assert!(matches!(
+            send_text_args("120363021033254949@g.us", "Olá"),
+            Err(AppError::InvalidRequest("Invalid phone number"))
+        ));
+        assert!(matches!(
+            send_text_args("5551999999999", "   "),
+            Err(AppError::InvalidRequest("Message must not be empty"))
+        ));
+        assert_eq!(
+            send_text_args("+55 (51) 99999-9999", "Olá").unwrap(),
+            "555199999999"
         );
     }
 

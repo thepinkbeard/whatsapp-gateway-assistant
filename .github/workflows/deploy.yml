@@ -1,4 +1,4 @@
-name: arm64-image-deploy
+name: amd64-image-deploy
 
 on:
   push:
@@ -8,13 +8,13 @@ on:
 
 # Um push novo cancela o build anterior: um build antigo nunca sobrescreve o :latest
 concurrency:
-  group: arm64-image-deploy
+  group: amd64-image-deploy
   cancel-in-progress: true
 
 jobs:
   docker-image-deploy:
     name: docker-image-deploy
-    # Runner x86 + QEMU: builda linux/arm64 em qualquer plano do GitHub
+    # Runner x86: build nativo de linux/amd64, sem QEMU
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -22,9 +22,6 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -46,9 +43,9 @@ jobs:
           context: .
           file: ./Dockerfile
           push: true
-          platforms: linux/arm64
-          cache-from: type=gha,scope=whatsapp-gateway-assistant-arm64
-          cache-to: type=gha,mode=max,scope=whatsapp-gateway-assistant-arm64
+          platforms: linux/amd64
+          cache-from: type=gha,scope=whatsapp-gateway-assistant-amd64
+          cache-to: type=gha,mode=max,scope=whatsapp-gateway-assistant-amd64
           tags: |
             ghcr.io/thepinkbeard/whatsapp-gateway-assistant:latest
             ghcr.io/thepinkbeard/whatsapp-gateway-assistant:${{ steps.vars.outputs.sha_short }}

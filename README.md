@@ -405,7 +405,7 @@ O assistente pessoal (`send_assistant_message` / `PERSONAL_WEBHOOK_URL`) e
 `escalate_to_oncall` continuam como estão. Se o mesmo telefone estiver armado
 nos dois, o check-in ganha e a resposta não vai ao plantão.
 
-Com `MCP_TOKEN`, as ferramentas existem em `POST /mcp` (`Authorization: Bearer <MCP_TOKEN>`), com os nomes `send_assistant_message`, `send_image`, `send_contact`, `send_group_message`, `send_checkin_message`, `close_checkin_chat`, `escalate_to_oncall` e `close_assistant_chat`. `send_group_message` recebe `chat_id` (`...@g.us`), `message` e `reply_to` opcional. `send_checkin_message` recebe `to`, `message` e `reply_to` opcional. `send_image` usa a mesma allowlist `MEDIA_ALLOWED_HOSTS` que `POST /message/image`; `to` aceita telefone com DDI ou JID terminado em `@g.us`. `send_contact` envia o mesmo cartão de `POST /message/contact` (`to`, `name`, `phone`). `list_recent_chats` lista conversas das últimas 24 horas (mesmos parâmetros de `GET /messages/chats`) — use `query` com o nome do grupo (ex.: `Preto no Branco`) e passe o `id` retornado em `get_recent_messages`. `get_recent_messages` lê o [histórico das últimas 24 horas](#histórico-das-últimas-24-horas) com os mesmos parâmetros de `GET /messages/recent`. O host precisa estar em `MCP_ALLOWED_HOSTS`. As ferramentas do assistente pessoal continuam exigindo a sessão pessoal. O prompt para o Grok está em [`docs/assistente-pessoal.md`](docs/assistente-pessoal.md).
+Com `MCP_TOKEN`, as ferramentas existem em `POST /mcp` (`Authorization: Bearer <MCP_TOKEN>`), com os nomes `send_message`, `send_assistant_message`, `send_image`, `send_contact`, `send_group_message`, `send_checkin_message`, `close_checkin_chat`, `escalate_to_oncall` e `close_assistant_chat`. `send_message` envia texto 1:1 pela sessão principal (`to`, `message` e `reply_to` opcional) sem exigir `PERSONAL_*` nem `CHECKIN_*` e sem armar espera. `send_group_message` recebe `chat_id` (`...@g.us`), `message` e `reply_to` opcional. `send_checkin_message` recebe `to`, `message` e `reply_to` opcional. `send_image` usa a mesma allowlist `MEDIA_ALLOWED_HOSTS` que `POST /message/image`; `to` aceita telefone com DDI ou JID terminado em `@g.us`. `send_contact` envia o mesmo cartão de `POST /message/contact` (`to`, `name`, `phone`). `list_recent_chats` lista conversas das últimas 24 horas (mesmos parâmetros de `GET /messages/chats`) — use `query` com o nome do grupo (ex.: `Preto no Branco`) e passe o `id` retornado em `get_recent_messages`. `get_recent_messages` lê o [histórico das últimas 24 horas](#histórico-das-últimas-24-horas) com os mesmos parâmetros de `GET /messages/recent`. O host precisa estar em `MCP_ALLOWED_HOSTS`. As ferramentas do assistente pessoal continuam exigindo a sessão pessoal. O prompt para o Grok está em [`docs/assistente-pessoal.md`](docs/assistente-pessoal.md).
 
 Exemplos prontos para a CLI do HTTPie estão em [`httpie/`](httpie/README.md).
 
@@ -455,8 +455,9 @@ mudança de `src/`.
 ## Deploy
 
 O workflow [deploy.yml](.github/workflows/deploy.yml) publica uma imagem
-`linux/amd64` no Docker Hub, nas tags `latest` e o commit curto. Ele não entra
-no servidor.
+`linux/amd64` no GHCR (`ghcr.io/thepinkbeard/whatsapp-gateway-assistant`), nas
+tags `latest` e o commit curto, usando `GITHUB_TOKEN`. Ele não entra no
+servidor.
 
 O compose de produção fica em `/root/apps/whatsapp-gateway` e aponta para
 `latest`. Um timer no servidor puxa essa tag, recria o container e chama
@@ -469,7 +470,5 @@ install -m 600 /dev/null /root/apps/whatsapp-gateway/.env
 nano /root/apps/whatsapp-gateway/.env
 ```
 
-Secrets do GitHub usados pelo workflow:
-
-- `DOCKER_USERNAME` e `DOCKER_PASSWORD` — use um token de acesso do Docker Hub
-  como senha, não a senha da conta.
+O workflow autentica no GHCR com o `GITHUB_TOKEN` do próprio job
+(`packages: write`). Não usa secrets do Docker Hub.
