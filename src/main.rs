@@ -236,6 +236,10 @@ fn protected_router(personal_enabled: bool, api_key: Arc<str>) -> Router<AppStat
                 get(api::whatsapp::personal_status),
             )
             .route("/whatsapp/personal/qr", get(api::whatsapp::personal_qr))
+            .route(
+                "/whatsapp/personal/groups",
+                get(api::groups::list_personal_groups),
+            )
             .route("/assistant/message", post(api::assistant::send_message))
             .route("/assistant/escalate", post(api::assistant::escalate))
             .route("/assistant/close", post(api::assistant::close))

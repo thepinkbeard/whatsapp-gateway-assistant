@@ -126,9 +126,9 @@ Na primeira inicialização, consulte `GET /whatsapp/qr` com `X-API-Key` para ob
   }
   ```
 
-- `GET /groups?q=` — protegido; lista os grupos em que a sessão participa.
-  O parâmetro opcional `q` filtra pelo nome do grupo, sem diferenciar
-  maiúsculas:
+- `GET /groups?q=` — protegido; lista os grupos em que a sessão da Preto no
+  Branco participa. O parâmetro opcional `q` filtra pelo nome do grupo, sem
+  diferenciar maiúsculas:
 
   ```json
   {
@@ -317,7 +317,7 @@ histórico quando `send_personal_message` enviou para ele.
 
 ## Sessão pessoal
 
-Com `PERSONAL_WHATSAPP_DATABASE_PATH`, o processo abre uma segunda sessão em outro SQLite. O QR e o status dela ficam em `GET /whatsapp/personal/qr` e `GET /whatsapp/personal/status`. Os endpoints atuais continuam na sessão da Preto no Branco, e `POST /message` não coloca ninguém em espera. O envio pelo WhatsApp pessoal existe só na ferramenta MCP `send_personal_message` (`to` aceita telefone com DDI ou JID `@g.us`) e só deve ser usado com instrução explícita e aceite claro do Leonardo, em conversa direta ou grupo. Esse envio não arma o assistente, o check-in nem o plantão.
+Com `PERSONAL_WHATSAPP_DATABASE_PATH`, o processo abre uma segunda sessão em outro SQLite. O QR e o status dela ficam em `GET /whatsapp/personal/qr` e `GET /whatsapp/personal/status`. Os grupos em que essa sessão já participa ficam em `GET /whatsapp/personal/groups?q=` (protegido): cada item traz `id` (chat_id terminado em `@g.us`), `name` (assunto) e `size`. O parâmetro opcional `q` filtra pelo nome, sem diferenciar maiúsculas nem acentos. Sem a sessão pessoal a rota não existe; desconectada, responde `PERSONAL_NOT_CONNECTED`. Os endpoints atuais continuam na sessão da Preto no Branco, e `POST /message` não coloca ninguém em espera. O envio pelo WhatsApp pessoal existe só na ferramenta MCP `send_personal_message` (`to` aceita telefone com DDI ou JID `@g.us`) e só deve ser usado com instrução explícita e aceite claro do Leonardo, em conversa direta ou grupo. Esse envio não arma o assistente, o check-in nem o plantão.
 
 Essa sessão se anuncia indisponível. Ela continua recebendo as mensagens, e o telefone principal segue com as notificações. A sessão da Preto no Branco continua se anunciando disponível.
 
@@ -405,7 +405,7 @@ O assistente pessoal (`send_assistant_message` / `PERSONAL_WEBHOOK_URL`) e
 `escalate_to_oncall` continuam como estão. Se o mesmo telefone estiver armado
 nos dois, o check-in ganha e a resposta não vai ao plantão.
 
-Com `MCP_TOKEN`, as ferramentas existem em `POST /mcp` (`Authorization: Bearer <MCP_TOKEN>`), com os nomes `send_assistant_message`, `send_personal_message`, `send_image`, `send_contact`, `send_group_message`, `send_checkin_message`, `close_checkin_chat`, `escalate_to_oncall` e `close_assistant_chat`. `send_personal_message` envia pela sessão pessoal (`to`, `message`, `reply_to` opcional); `to` aceita telefone com DDI ou JID terminado em `@g.us`. Sem a sessão pessoal habilitada a ferramenta responde que ela não está habilitada; desconectada, que não está conectada. `send_group_message` recebe `chat_id` (`...@g.us`), `message` e `reply_to` opcional. `send_checkin_message` recebe `to`, `message` e `reply_to` opcional. `send_image` usa a mesma allowlist `MEDIA_ALLOWED_HOSTS` que `POST /message/image`; `to` aceita telefone com DDI ou JID terminado em `@g.us`. `send_contact` envia o mesmo cartão de `POST /message/contact` (`to`, `name`, `phone`). `list_recent_chats` lista conversas das últimas 24 horas (mesmos parâmetros de `GET /messages/chats`) — use `query` com o nome do grupo (ex.: `Preto no Branco`) e passe o `id` retornado em `get_recent_messages`. `get_recent_messages` lê o [histórico das últimas 24 horas](#histórico-das-últimas-24-horas) com os mesmos parâmetros de `GET /messages/recent`. O host precisa estar em `MCP_ALLOWED_HOSTS`. As ferramentas do assistente pessoal continuam exigindo a sessão pessoal. O prompt para o Grok está em [`docs/assistente-pessoal.md`](docs/assistente-pessoal.md).
+Com `MCP_TOKEN`, as ferramentas existem em `POST /mcp` (`Authorization: Bearer <MCP_TOKEN>`), com os nomes `send_assistant_message`, `send_personal_message`, `list_personal_groups`, `send_image`, `send_contact`, `send_group_message`, `send_checkin_message`, `close_checkin_chat`, `escalate_to_oncall`, `close_assistant_chat`, `list_recent_chats` e `get_recent_messages`. `send_personal_message` envia pela sessão pessoal (`to`, `message`, `reply_to` opcional); `to` aceita telefone com DDI ou JID terminado em `@g.us`. Sem a sessão pessoal habilitada a ferramenta responde que ela não está habilitada; desconectada, que não está conectada. `send_group_message` recebe `chat_id` (`...@g.us`), `message` e `reply_to` opcional. `send_checkin_message` recebe `to`, `message` e `reply_to` opcional. `send_image` usa a mesma allowlist `MEDIA_ALLOWED_HOSTS` que `POST /message/image`; `to` aceita telefone com DDI ou JID terminado em `@g.us`. `send_contact` envia o mesmo cartão de `POST /message/contact` (`to`, `name`, `phone`). `list_recent_chats` lista conversas das últimas 24 horas (mesmos parâmetros de `GET /messages/chats`) — use `query` com o nome do grupo (ex.: `Preto no Branco`) e passe o `id` retornado em `get_recent_messages`. Na sessão pessoal, grupo só entra nessa lista quando houve envio gravado na janela; para descobrir os grupos em que o WhatsApp pessoal já participa, use `list_personal_groups` (`query` opcional, case e acento indiferentes). Cada item traz `id` (`chat_id` terminado em `@g.us`) e `name`; esse `id` serve em `send_personal_message` e `get_recent_messages`. Sem a sessão pessoal habilitada a ferramenta responde que ela não está habilitada; desconectada, que não está conectada. `get_recent_messages` lê o [histórico das últimas 24 horas](#histórico-das-últimas-24-horas) com os mesmos parâmetros de `GET /messages/recent`. O host precisa estar em `MCP_ALLOWED_HOSTS`. As ferramentas do assistente pessoal continuam exigindo a sessão pessoal. O prompt para o Grok está em [`docs/assistente-pessoal.md`](docs/assistente-pessoal.md).
 
 Exemplos prontos para a CLI do HTTPie estão em [`httpie/`](httpie/README.md).
 

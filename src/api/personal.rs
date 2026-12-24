@@ -9,6 +9,16 @@ use crate::{
     whatsapp::client::Jid,
 };
 
+/// MCP `list_personal_groups` and `GET /whatsapp/personal/groups`. Lists the
+/// groups the personal session already participates in, from the live session.
+pub async fn perform_list_groups(
+    state: &AppState,
+    query: Option<&str>,
+) -> Result<Vec<crate::whatsapp::service::GroupSummary>, AppError> {
+    let personal = state.personal.as_ref().ok_or(AppError::PersonalDisabled)?;
+    personal.list_groups(query).await
+}
+
 /// MCP `send_personal_message`. Sends on the personal session, records the
 /// outbound row, and does not arm the assistant, check-in, or on-call flow.
 /// `to` is a phone with country code or a `@g.us` group JID, same routing as

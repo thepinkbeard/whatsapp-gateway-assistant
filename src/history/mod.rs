@@ -673,6 +673,15 @@ fn upsert_chat(connection: &Connection, message: &NewMessage) -> rusqlite::Resul
     Ok(())
 }
 
+/// Case- and accent-insensitive substring on a chat or group name. An empty
+/// query matches every name.
+pub(crate) fn name_matches_query(name: &str, query: Option<&str>) -> bool {
+    let Some(query) = query.map(str::trim).filter(|value| !value.is_empty()) else {
+        return true;
+    };
+    fold_key(name).contains(&fold_key(query))
+}
+
 /// Lowercase Latin letters with common Portuguese diacritics folded away, so
 /// a query like "branco" matches "Branco" and "São" matches "sao".
 fn fold_key(value: &str) -> String {
@@ -1778,5 +1787,14 @@ mod tests {
         assert!(fold_key("Preto no Branco").contains(&fold_key("branco")));
         assert!(fold_key("São Paulo").contains(&fold_key("sao")));
         assert!(!fold_key("Equipe Fiscal").contains(&fold_key("vendas")));
+    }
+
+    #[test]
+    fn name_matches_query_is_case_and_accent_insensitive() {
+        assert!(super::name_matches_query("Grande Família", None));
+        assert!(super::name_matches_query("Grande Família", Some("")));
+        assert!(super::name_matches_query("Grande Família", Some("FAMILIA")));
+        assert!(super::name_matches_query("Equipe PnB", Some("equipe")));
+        assert!(!super::name_matches_query("Equipe PnB", Some("vendas")));
     }
 }

@@ -18,11 +18,13 @@ use whatsapp_rust::waproto::whatsapp::device_props::PlatformType;
 use crate::{
     assistant::{AssistantStore, PersonalMessage, is_personal_dm, to_chrono},
     error::AppError,
-    history::{Account, MessageHistory, counterpart_phone, record_seen},
+    history::{Account, MessageHistory, counterpart_phone, name_matches_query, record_seen},
     observer::{message_text, parse_group_id},
     transcribe::Transcriber,
     whatsapp::client::Jid,
-    whatsapp::service::{StoredQuote, mask_phone, message_replying_to},
+    whatsapp::service::{
+        GroupSummary, StoredQuote, mask_phone, message_replying_to, summarize_participating_groups,
+    },
 };
 
 const MAX_QUOTES: usize = 2_000;
@@ -233,6 +235,25 @@ impl PersonalSession {
         }
     }
 
+    /// Groups this personal session already participates in, from
+    /// `get_participating`. Independent of the 24-hour message history.
+    pub async fn list_groups(&self, query: Option<&str>) -> Result<Vec<GroupSummary>, AppError> {
+        Ok(summarize_participating_groups(
+            self.participating_groups()
+                .await?
+                .into_iter()
+                .map(|(jid, metadata)| {
+                    (
+                        jid.to_string(),
+                        metadata.subject,
+                        metadata.size.or(Some(metadata.participants.len() as u32)),
+                    )
+                }),
+            query,
+            name_matches_query,
+        ))
+    }
+
     async fn participating_groups(
         &self,
     ) -> Result<HashMap<Jid, whatsapp_rust::GroupMetadata>, AppError> {
@@ -346,5 +367,90 @@ async fn record_personal_message(
         .await
     {
         warn!(error = %error, "Personal message was not stored");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Jid;
+    use crate::{
+        history::name_matches_query,
+        whatsapp::service::{GroupSummary, summarize_participating_groups},
+    };
+
+    fn participating_fixture() -> Vec<(String, String, Option<u32>)> {
+        vec![
+            (
+                "120363021033254949@g.us".to_owned(),
+                "Equipe PnB".to_owned(),
+                Some(8),
+            ),
+            (
+                "120363199999999999@g.us".to_owned(),
+                "Grande Família".to_owned(),
+                Some(21),
+            ),
+            (
+                "120363188888888888@g.us".to_owned(),
+                "Outro grupo".to_owned(),
+                Some(3),
+            ),
+        ]
+    }
+
+    #[test]
+    fn participating_group_jid_maps_to_g_us_chat_id_and_subject() {
+        let jid: Jid = "120363021033254949@g.us".parse().expect("group jid");
+        assert!(jid.to_string().ends_with("@g.us"));
+
+        let groups = summarize_participating_groups(
+            [(jid.to_string(), "Equipe PnB".to_owned(), Some(8))],
+            None,
+            name_matches_query,
+        );
+        assert_eq!(
+            groups,
+            vec![GroupSummary {
+                id: "120363021033254949@g.us".to_owned(),
+                name: "Equipe PnB".to_owned(),
+                size: Some(8),
+            }]
+        );
+        assert!(groups[0].id.ends_with("@g.us"));
+    }
+
+    #[test]
+    fn personal_group_list_filters_by_name_ignoring_case_and_accents() {
+        let by_case = summarize_participating_groups(
+            participating_fixture(),
+            Some("equipe pnb"),
+            name_matches_query,
+        );
+        assert_eq!(by_case.len(), 1);
+        assert_eq!(by_case[0].id, "120363021033254949@g.us");
+        assert_eq!(by_case[0].name, "Equipe PnB");
+
+        let by_accent = summarize_participating_groups(
+            participating_fixture(),
+            Some("familia"),
+            name_matches_query,
+        );
+        assert_eq!(by_accent.len(), 1);
+        assert_eq!(by_accent[0].id, "120363199999999999@g.us");
+        assert_eq!(by_accent[0].name, "Grande Família");
+
+        let none = summarize_participating_groups(
+            participating_fixture(),
+            Some("vendas"),
+            name_matches_query,
+        );
+        assert!(none.is_empty());
+
+        let all = summarize_participating_groups(participating_fixture(), None, name_matches_query);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].name, "Equipe PnB");
+        assert_eq!(all[1].name, "Grande Família");
+        assert_eq!(all[2].name, "Outro grupo");
+        assert!(all.iter().all(|group| group.id.ends_with("@g.us")));
     }
 }

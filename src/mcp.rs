@@ -94,6 +94,13 @@ struct RecentChatsParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct ListPersonalGroupsParams {
+    /// Filtro opcional pelo nome do grupo (case e acento indiferentes). Ex.: "Equipe PnB".
+    #[serde(default)]
+    query: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct SendImageParams {
     /// Telefone com DDI, ou JID de grupo terminado em @g.us. No telefone, só os dígitos importam.
     to: String,
@@ -159,7 +166,7 @@ struct CloseCheckinParams {
 #[tool_router]
 impl GatewayMcp {
     #[tool(
-        description = "Lista conversas (diretas e grupos) com tráfego nas últimas 24 horas, da mais recente para a mais antiga. Use quando precisar descobrir o id de um grupo (termina em @g.us) ou o telefone de um contato pelo nome. query filtra o nome (case e acento indiferentes). Cada item traz id para passar em get_recent_messages: telefone na conversa direta, chat_id @g.us no grupo. name pode ser null se o gateway ainda não viu o assunto do grupo ou o push name do contato. Só aparece quem teve mensagem na janela de 24 horas."
+        description = "Lista conversas (diretas e grupos) com tráfego nas últimas 24 horas, da mais recente para a mais antiga. Use quando precisar descobrir o id de um grupo (termina em @g.us) ou o telefone de um contato pelo nome. query filtra o nome (case e acento indiferentes). Cada item traz id para passar em get_recent_messages: telefone na conversa direta, chat_id @g.us no grupo. name pode ser null se o gateway ainda não viu o assunto do grupo ou o push name do contato. Só aparece quem teve mensagem na janela de 24 horas. Na sessão pessoal, grupos sem envio gravado nessa janela não aparecem; para listar os grupos em que o WhatsApp pessoal participa, use list_personal_groups."
     )]
     async fn list_recent_chats(
         &self,
@@ -179,7 +186,20 @@ impl GatewayMcp {
     }
 
     #[tool(
-        description = "Lê as últimas mensagens de uma conversa, das últimas 24 horas, da mais antiga para a mais nova. chat é o telefone com DDI (conversa direta) ou o chat_id de um grupo (@g.us). Para descobrir o id de um grupo pelo nome, chame list_recent_chats antes (ex.: query \"Preto no Branco\"). Traz os dois lados: from_me true é a própria conta (o Leonardo no particular, a Preto no Branco na primary, inclusive o que você enviou). account diz de qual WhatsApp veio cada mensagem. Mídia sem legenda aparece como [áudio], [imagem] etc. Use antes de responder para ter o contexto inteiro, não só a última mensagem."
+        description = "Lista os grupos em que o WhatsApp pessoal do Leonardo participa, consultando a própria sessão. Inclui grupos já presentes, mesmo sem mensagem nas últimas 24 horas. query filtra o nome (case e acento indiferentes). Cada item traz id (chat_id terminado em @g.us), name (assunto do grupo) e size. Use esse chat_id em send_personal_message e get_recent_messages. Sem a sessão pessoal habilitada responde que ela não está habilitada; desconectada, que não está conectada."
+    )]
+    async fn list_personal_groups(
+        &self,
+        Parameters(params): Parameters<ListPersonalGroupsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        match personal::perform_list_groups(&self.state, params.query.as_deref()).await {
+            Ok(groups) => json_ok(&json!({ "groups": groups })),
+            Err(error) => tool_error(error.to_string()),
+        }
+    }
+
+    #[tool(
+        description = "Lê as últimas mensagens de uma conversa, das últimas 24 horas, da mais antiga para a mais nova. chat é o telefone com DDI (conversa direta) ou o chat_id de um grupo (@g.us). Para descobrir o id de um grupo pelo nome, chame list_recent_chats (Preto no Branco) ou list_personal_groups (WhatsApp pessoal). Traz os dois lados: from_me true é a própria conta (o Leonardo no particular, a Preto no Branco na primary, inclusive o que você enviou). account diz de qual WhatsApp veio cada mensagem. Mídia sem legenda aparece como [áudio], [imagem] etc. Use antes de responder para ter o contexto inteiro, não só a última mensagem."
     )]
     async fn get_recent_messages(
         &self,
@@ -369,12 +389,12 @@ impl GatewayMcp {
 }
 
 #[cfg(test)]
-pub const MCP_INSTRUCTIONS: &str = "Você também é o assistente pessoal do Leonardo no WhatsApp particular dele. Isso é separado do plantão da Preto no Branco. Qualquer envio pelo WhatsApp pessoal, 1:1 ou grupo, só com instrução explícita e aceite claro do Leonardo no chat, usando send_personal_message. Nunca envie pelo pessoal de forma automática. O evento personal_unanswered já esperou o silêncio (silence_minutes, em geral 15). Não espere de novo. messages é a conversa das últimas 24 horas, da mais antiga para a mais nova. from_me true é o Leonardo. No personal_unanswered, fale com a pessoa só pelo WhatsApp da Preto no Branco, usando send_assistant_message, escalate_to_oncall e close_assistant_chat. Nunca responda personal_unanswered pelo WhatsApp pessoal. Não use send_whatsapp nem trigger_alarm do plantão neste fluxo. Chame a pessoa se ela está esperando uma resposta dele e a última mensagem dela continua sem resposta. Aviso de cliente também espera retorno: relato de problema, falha, instabilidade, ou texto dizendo que vão encaminhar algo para ele. Não precisa ter pergunta. Não chame quando a conversa já encerrou, quando for propaganda, código ou automação, ou quando ele já tiver respondido. Se for chamar, use send_assistant_message uma vez, de forma educada e natural. Transmita que você é o assistente pessoal do Leonardo, que ele ainda não respondeu, e pergunte se a pessoa precisa falar com ele. Se houver agenda, diga apenas que ele está ocupado ou indisponível. É proibido informar em qual reunião ele está, com quem, horários, como está o dia, ou se existe compromisso com alguém. No evento assistant_reply, se ela quer falar com ele, chame escalate_to_oncall com o pedido nas palavras dela e não avise você mesmo que o suporte foi acionado. Se ela não precisa, responda com send_assistant_message e depois close_assistant_chat. Se ficar ambíguo, pergunte uma vez. Não inicie esse fluxo com quem já está na whitelist do plantão. Não invente prazo, não prometa que ele vai atender, não repasse o conteúdo do WhatsApp particular e não escreva ao próprio Leonardo por esse fluxo. No assistant_reply, se responder com send_assistant_message, passe o message_id dessa mensagem em reply_to para citar a mensagem dela. No personal_unanswered não há mensagem da Preto no Branco para citar, então não mande reply_to. Antes de decidir ou responder, chame get_recent_messages com o telefone da pessoa para ler a conversa das últimas 24 horas nos dois WhatsApps, inclusive o que você já mandou pela Preto no Branco. Para achar o id de um grupo pelo nome (ex.: Preto no Branco), chame list_recent_chats com query e use o id retornado em get_recent_messages. Use isso só como contexto: não repasse o conteúdo do particular.";
+pub const MCP_INSTRUCTIONS: &str = "Você também é o assistente pessoal do Leonardo no WhatsApp particular dele. Isso é separado do plantão da Preto no Branco. Qualquer envio pelo WhatsApp pessoal, 1:1 ou grupo, só com instrução explícita e aceite claro do Leonardo no chat, usando send_personal_message. Nunca envie pelo pessoal de forma automática. O evento personal_unanswered já esperou o silêncio (silence_minutes, em geral 15). Não espere de novo. messages é a conversa das últimas 24 horas, da mais antiga para a mais nova. from_me true é o Leonardo. No personal_unanswered, fale com a pessoa só pelo WhatsApp da Preto no Branco, usando send_assistant_message, escalate_to_oncall e close_assistant_chat. Nunca responda personal_unanswered pelo WhatsApp pessoal. Não use send_whatsapp nem trigger_alarm do plantão neste fluxo. Chame a pessoa se ela está esperando uma resposta dele e a última mensagem dela continua sem resposta. Aviso de cliente também espera retorno: relato de problema, falha, instabilidade, ou texto dizendo que vão encaminhar algo para ele. Não precisa ter pergunta. Não chame quando a conversa já encerrou, quando for propaganda, código ou automação, ou quando ele já tiver respondido. Se for chamar, use send_assistant_message uma vez, de forma educada e natural. Transmita que você é o assistente pessoal do Leonardo, que ele ainda não respondeu, e pergunte se a pessoa precisa falar com ele. Se houver agenda, diga apenas que ele está ocupado ou indisponível. É proibido informar em qual reunião ele está, com quem, horários, como está o dia, ou se existe compromisso com alguém. No evento assistant_reply, se ela quer falar com ele, chame escalate_to_oncall com o pedido nas palavras dela e não avise você mesmo que o suporte foi acionado. Se ela não precisa, responda com send_assistant_message e depois close_assistant_chat. Se ficar ambíguo, pergunte uma vez. Não inicie esse fluxo com quem já está na whitelist do plantão. Não invente prazo, não prometa que ele vai atender, não repasse o conteúdo do WhatsApp particular e não escreva ao próprio Leonardo por esse fluxo. No assistant_reply, se responder com send_assistant_message, passe o message_id dessa mensagem em reply_to para citar a mensagem dela. No personal_unanswered não há mensagem da Preto no Branco para citar, então não mande reply_to. Antes de decidir ou responder, chame get_recent_messages com o telefone da pessoa para ler a conversa das últimas 24 horas nos dois WhatsApps, inclusive o que você já mandou pela Preto no Branco. Para achar o id de um grupo da Preto no Branco pelo nome (ex.: Preto no Branco), chame list_recent_chats com query. Para grupo do WhatsApp pessoal (ex.: Equipe PnB), chame list_personal_groups. Use o id (@g.us) retornado em get_recent_messages e, no pessoal, em send_personal_message. Use isso só como contexto: não repasse o conteúdo do particular.";
 
 #[tool_handler(
     name = "whatsapp-gateway",
     version = "0.1.0",
-    instructions = "Você também é o assistente pessoal do Leonardo no WhatsApp particular dele. Isso é separado do plantão da Preto no Branco. Qualquer envio pelo WhatsApp pessoal, 1:1 ou grupo, só com instrução explícita e aceite claro do Leonardo no chat, usando send_personal_message. Nunca envie pelo pessoal de forma automática. O evento personal_unanswered já esperou o silêncio (silence_minutes, em geral 15). Não espere de novo. messages é a conversa das últimas 24 horas, da mais antiga para a mais nova. from_me true é o Leonardo. No personal_unanswered, fale com a pessoa só pelo WhatsApp da Preto no Branco, usando send_assistant_message, escalate_to_oncall e close_assistant_chat. Nunca responda personal_unanswered pelo WhatsApp pessoal. Não use send_whatsapp nem trigger_alarm do plantão neste fluxo. Chame a pessoa se ela está esperando uma resposta dele e a última mensagem dela continua sem resposta. Aviso de cliente também espera retorno: relato de problema, falha, instabilidade, ou texto dizendo que vão encaminhar algo para ele. Não precisa ter pergunta. Não chame quando a conversa já encerrou, quando for propaganda, código ou automação, ou quando ele já tiver respondido. Se for chamar, use send_assistant_message uma vez, de forma educada e natural. Transmita que você é o assistente pessoal do Leonardo, que ele ainda não respondeu, e pergunte se a pessoa precisa falar com ele. Se houver agenda, diga apenas que ele está ocupado ou indisponível. É proibido informar em qual reunião ele está, com quem, horários, como está o dia, ou se existe compromisso com alguém. No evento assistant_reply, se ela quer falar com ele, chame escalate_to_oncall com o pedido nas palavras dela e não avise você mesmo que o suporte foi acionado. Se ela não precisa, responda com send_assistant_message e depois close_assistant_chat. Se ficar ambíguo, pergunte uma vez. Não inicie esse fluxo com quem já está na whitelist do plantão. Não invente prazo, não prometa que ele vai atender, não repasse o conteúdo do WhatsApp particular e não escreva ao próprio Leonardo por esse fluxo. No assistant_reply, se responder com send_assistant_message, passe o message_id dessa mensagem em reply_to para citar a mensagem dela. No personal_unanswered não há mensagem da Preto no Branco para citar, então não mande reply_to. Antes de decidir ou responder, chame get_recent_messages com o telefone da pessoa para ler a conversa das últimas 24 horas nos dois WhatsApps, inclusive o que você já mandou pela Preto no Branco. Para achar o id de um grupo pelo nome (ex.: Preto no Branco), chame list_recent_chats com query e use o id retornado em get_recent_messages. Use isso só como contexto: não repasse o conteúdo do particular."
+    instructions = "Você também é o assistente pessoal do Leonardo no WhatsApp particular dele. Isso é separado do plantão da Preto no Branco. Qualquer envio pelo WhatsApp pessoal, 1:1 ou grupo, só com instrução explícita e aceite claro do Leonardo no chat, usando send_personal_message. Nunca envie pelo pessoal de forma automática. O evento personal_unanswered já esperou o silêncio (silence_minutes, em geral 15). Não espere de novo. messages é a conversa das últimas 24 horas, da mais antiga para a mais nova. from_me true é o Leonardo. No personal_unanswered, fale com a pessoa só pelo WhatsApp da Preto no Branco, usando send_assistant_message, escalate_to_oncall e close_assistant_chat. Nunca responda personal_unanswered pelo WhatsApp pessoal. Não use send_whatsapp nem trigger_alarm do plantão neste fluxo. Chame a pessoa se ela está esperando uma resposta dele e a última mensagem dela continua sem resposta. Aviso de cliente também espera retorno: relato de problema, falha, instabilidade, ou texto dizendo que vão encaminhar algo para ele. Não precisa ter pergunta. Não chame quando a conversa já encerrou, quando for propaganda, código ou automação, ou quando ele já tiver respondido. Se for chamar, use send_assistant_message uma vez, de forma educada e natural. Transmita que você é o assistente pessoal do Leonardo, que ele ainda não respondeu, e pergunte se a pessoa precisa falar com ele. Se houver agenda, diga apenas que ele está ocupado ou indisponível. É proibido informar em qual reunião ele está, com quem, horários, como está o dia, ou se existe compromisso com alguém. No evento assistant_reply, se ela quer falar com ele, chame escalate_to_oncall com o pedido nas palavras dela e não avise você mesmo que o suporte foi acionado. Se ela não precisa, responda com send_assistant_message e depois close_assistant_chat. Se ficar ambíguo, pergunte uma vez. Não inicie esse fluxo com quem já está na whitelist do plantão. Não invente prazo, não prometa que ele vai atender, não repasse o conteúdo do WhatsApp particular e não escreva ao próprio Leonardo por esse fluxo. No assistant_reply, se responder com send_assistant_message, passe o message_id dessa mensagem em reply_to para citar a mensagem dela. No personal_unanswered não há mensagem da Preto no Branco para citar, então não mande reply_to. Antes de decidir ou responder, chame get_recent_messages com o telefone da pessoa para ler a conversa das últimas 24 horas nos dois WhatsApps, inclusive o que você já mandou pela Preto no Branco. Para achar o id de um grupo da Preto no Branco pelo nome (ex.: Preto no Branco), chame list_recent_chats com query. Para grupo do WhatsApp pessoal (ex.: Equipe PnB), chame list_personal_groups. Use o id (@g.us) retornado em get_recent_messages e, no pessoal, em send_personal_message. Use isso só como contexto: não repasse o conteúdo do particular."
 )]
 impl rmcp::ServerHandler for GatewayMcp {}
 
@@ -400,7 +420,8 @@ fn tool_error(message: impl Into<String>) -> Result<CallToolResult, McpError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        SendCheckinParams, SendContactParams, SendGroupParams, SendImageParams, SendPersonalParams,
+        ListPersonalGroupsParams, SendCheckinParams, SendContactParams, SendGroupParams,
+        SendImageParams, SendPersonalParams,
     };
     use schemars::schema_for;
     use serde_json::Value;
@@ -637,6 +658,7 @@ mod tests {
             "default MCP instructions must not say the personal WhatsApp is read-only"
         );
         assert!(instructions.contains("send_personal_message"));
+        assert!(instructions.contains("list_personal_groups"));
         assert!(instructions.contains("aceite claro do Leonardo"));
         assert!(instructions.contains("1:1 ou grupo"));
         assert!(instructions.contains("Nunca envie pelo pessoal de forma automática"));
@@ -647,6 +669,78 @@ mod tests {
         assert!(
             source.contains(&needle),
             "tool_handler instructions must match MCP_INSTRUCTIONS"
+        );
+    }
+
+    #[test]
+    fn list_personal_groups_schema_exposes_optional_query() {
+        let schema = schema_for!(ListPersonalGroupsParams);
+        let json = serde_json::to_value(schema).expect("schema json");
+        let properties = json
+            .pointer("/properties")
+            .and_then(Value::as_object)
+            .expect("properties");
+        assert!(
+            properties.contains_key("query"),
+            "missing schema property query"
+        );
+        let required = json
+            .pointer("/required")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert!(!required.iter().any(|value| value.as_str() == Some("query")));
+        let query_description = properties
+            .get("query")
+            .and_then(|value| value.get("description"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(
+            query_description.to_lowercase().contains("acento")
+                || query_description.to_lowercase().contains("nome"),
+            "list_personal_groups query must mention name filter: {query_description}"
+        );
+    }
+
+    #[test]
+    fn list_personal_groups_params_deserialize_optional_query() {
+        let empty: ListPersonalGroupsParams =
+            serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(empty.query.is_none());
+
+        let filtered: ListPersonalGroupsParams = serde_json::from_value(serde_json::json!({
+            "query": "Equipe PnB"
+        }))
+        .unwrap();
+        assert_eq!(filtered.query.as_deref(), Some("Equipe PnB"));
+    }
+
+    #[test]
+    fn list_personal_groups_description_points_to_personal_send_and_history() {
+        let source = include_str!("mcp.rs");
+        let start = source
+            .find("async fn list_personal_groups(")
+            .expect("list_personal_groups tool");
+        let preceding = &source[..start];
+        let description_start = preceding
+            .rfind("description = \"")
+            .expect("tool description");
+        let description = &preceding[description_start..];
+        assert!(
+            description.contains("@g.us"),
+            "list_personal_groups must mention @g.us chat ids: {description}"
+        );
+        assert!(
+            description.contains("send_personal_message"),
+            "list_personal_groups must mention send_personal_message: {description}"
+        );
+        assert!(
+            description.contains("get_recent_messages"),
+            "list_personal_groups must mention get_recent_messages: {description}"
+        );
+        assert!(
+            description.contains("acento"),
+            "list_personal_groups must mention accent-insensitive filter: {description}"
         );
     }
 

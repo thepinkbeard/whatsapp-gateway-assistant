@@ -39,11 +39,32 @@ pub struct WhatsAppService {
     history: Arc<MessageHistory>,
 }
 
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct GroupSummary {
     pub id: String,
     pub name: String,
     pub size: Option<u32>,
+}
+
+/// Maps participating-group metadata to the public summary, keeps groups whose
+/// subject matches `query`, and sorts by name then id.
+pub(crate) fn summarize_participating_groups(
+    groups: impl IntoIterator<Item = (String, String, Option<u32>)>,
+    query: Option<&str>,
+    name_matches: impl Fn(&str, Option<&str>) -> bool,
+) -> Vec<GroupSummary> {
+    let mut groups: Vec<_> = groups
+        .into_iter()
+        .map(|(id, name, size)| GroupSummary { id, name, size })
+        .filter(|group| name_matches(&group.name, query))
+        .collect();
+    groups.sort_by(|left, right| {
+        left.name
+            .to_lowercase()
+            .cmp(&right.name.to_lowercase())
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    groups
 }
 
 type TrackedMessages = Arc<RwLock<HashMap<String, TrackedMessage>>>;
@@ -275,24 +296,20 @@ impl WhatsAppService {
     }
 
     pub async fn list_groups(&self, query: Option<&str>) -> Result<Vec<GroupSummary>, AppError> {
-        let mut groups: Vec<_> = self
-            .participating_groups()
-            .await?
-            .into_iter()
-            .map(|(jid, metadata)| GroupSummary {
-                id: jid.to_string(),
-                name: metadata.subject,
-                size: metadata.size.or(Some(metadata.participants.len() as u32)),
-            })
-            .filter(|group| matches_group_query(&group.name, query))
-            .collect();
-        groups.sort_by(|left, right| {
-            left.name
-                .to_lowercase()
-                .cmp(&right.name.to_lowercase())
-                .then_with(|| left.id.cmp(&right.id))
-        });
-        Ok(groups)
+        Ok(summarize_participating_groups(
+            self.participating_groups()
+                .await?
+                .into_iter()
+                .map(|(jid, metadata)| {
+                    (
+                        jid.to_string(),
+                        metadata.subject,
+                        metadata.size.or(Some(metadata.participants.len() as u32)),
+                    )
+                }),
+            query,
+            matches_group_query,
+        ))
     }
 
     pub async fn list_observers(&self) -> Vec<Observer> {
