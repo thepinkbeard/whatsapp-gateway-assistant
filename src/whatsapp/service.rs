@@ -89,12 +89,12 @@ struct ConversationCues {
 }
 
 #[derive(Clone)]
-struct StoredQuote {
-    message_id: String,
-    sender_jid: String,
-    chat_jid: String,
-    quoted_message: wa::Message,
-    created_at: Instant,
+pub(crate) struct StoredQuote {
+    pub(crate) message_id: String,
+    pub(crate) sender_jid: String,
+    pub(crate) chat_jid: String,
+    pub(crate) quoted_message: wa::Message,
+    pub(crate) created_at: Instant,
 }
 
 struct TypingSession {
@@ -946,7 +946,7 @@ async fn note_direct_message(cues: &ConversationCues, ctx: &MessageContext) {
         .await;
 }
 
-fn message_replying_to(text: String, quote: &StoredQuote) -> Option<wa::Message> {
+pub(crate) fn message_replying_to(text: String, quote: &StoredQuote) -> Option<wa::Message> {
     let context = quote_context_info(quote)?;
     Some(wa::Message::text_with_context(text, context))
 }

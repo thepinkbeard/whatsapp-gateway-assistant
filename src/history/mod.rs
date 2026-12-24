@@ -34,7 +34,7 @@ const PRUNE_EVERY: StdDuration = StdDuration::from_secs(10 * 60);
 pub enum Account {
     /// The Preto no Branco session, which sends and receives.
     Primary,
-    /// The read-only personal session.
+    /// The personal WhatsApp session of the account owner.
     Personal,
 }
 

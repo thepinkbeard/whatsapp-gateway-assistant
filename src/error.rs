@@ -26,6 +26,8 @@ pub enum AppError {
     StorageFailed,
     #[error("personal WhatsApp session is not enabled")]
     PersonalDisabled,
+    #[error("personal WhatsApp is not connected")]
+    PersonalNotConnected,
     #[error("check-in webhook is not configured")]
     CheckinDisabled,
     #[error("phone is not waiting on the assistant")]
@@ -71,6 +73,11 @@ impl IntoResponse for AppError {
             ),
             Self::ObserverNotFound => (StatusCode::NOT_FOUND, "OBSERVER_NOT_FOUND", None),
             Self::PersonalDisabled => (StatusCode::NOT_FOUND, "PERSONAL_DISABLED", None),
+            Self::PersonalNotConnected => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "PERSONAL_NOT_CONNECTED",
+                None,
+            ),
             Self::CheckinDisabled => (StatusCode::NOT_FOUND, "CHECKIN_DISABLED", None),
             Self::NotPending => (
                 StatusCode::CONFLICT,

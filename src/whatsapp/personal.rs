@@ -1,28 +1,38 @@
 use std::{
+    collections::HashMap,
     path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tokio::sync::RwLock;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::store::DevicePropsOverride;
+use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust::waproto::whatsapp::device_props::PlatformType;
 
 use crate::{
     assistant::{AssistantStore, PersonalMessage, is_personal_dm, to_chrono},
+    error::AppError,
     history::{Account, MessageHistory, counterpart_phone, record_seen},
+    observer::{message_text, parse_group_id},
     transcribe::Transcriber,
+    whatsapp::client::Jid,
+    whatsapp::service::{StoredQuote, mask_phone, message_replying_to},
 };
 
-/// Read-only personal WhatsApp session. It has no send method.
+const MAX_QUOTES: usize = 2_000;
+
+/// Personal WhatsApp session. Inbound stays listen-only except for the
+/// dedicated MCP send path, which does not arm the assistant or check-in.
 pub struct PersonalSession {
     client: Arc<Client>,
     current_qr: Arc<RwLock<Option<String>>>,
+    quotes: Arc<RwLock<HashMap<String, StoredQuote>>>,
 }
 
 impl PersonalSession {
@@ -44,6 +54,9 @@ impl PersonalSession {
         let qr_after_connect = Arc::clone(&current_qr);
         let had_connected = Arc::new(AtomicBool::new(false));
         let had_connected_callback = Arc::clone(&had_connected);
+        let quotes: Arc<RwLock<HashMap<String, StoredQuote>>> =
+            Arc::new(RwLock::new(HashMap::new()));
+        let quotes_for_messages = Arc::clone(&quotes);
 
         let bot = Bot::builder()
             .with_backend(backend)
@@ -86,11 +99,13 @@ impl PersonalSession {
                 let store = Arc::clone(&store);
                 let messages = Arc::clone(&messages);
                 let transcriber = Arc::clone(&transcriber);
+                let quotes = Arc::clone(&quotes_for_messages);
                 async move {
                     let body = transcriber.display_text_for(&ctx).await;
                     if is_personal_dm(ctx.info.source.is_group, &ctx.info.source.chat) {
                         record_seen(&messages, Account::Personal, &ctx, body.as_deref()).await;
                     }
+                    remember_quote(&quotes, &ctx).await;
                     record_personal_message(&store, &ctx, history, silence, body).await;
                 }
             })
@@ -101,6 +116,7 @@ impl PersonalSession {
         let session = Self {
             client: handle.client(),
             current_qr,
+            quotes,
         };
         Ok((session, handle))
     }
@@ -111,6 +127,190 @@ impl PersonalSession {
 
     pub async fn current_qr(&self) -> Option<String> {
         self.current_qr.read().await.clone()
+    }
+
+    /// Sends plain text on the personal session. Does not record history:
+    /// the caller persists `account = personal` and the assistant store.
+    pub async fn send_text(
+        &self,
+        phone: String,
+        message: String,
+        reply_to: Option<String>,
+    ) -> Result<String, AppError> {
+        let masked_phone = mask_phone(&phone);
+        if !self.client.is_connected() {
+            warn!(phone = %masked_phone, "Personal WhatsApp send rejected because it is disconnected");
+            return Err(AppError::PersonalNotConnected);
+        }
+
+        info!(phone = %masked_phone, "Personal WhatsApp message send requested");
+        let recipient = Jid::pn(phone.clone());
+        let contact_results = self
+            .client
+            .contacts()
+            .is_on_whatsapp(std::slice::from_ref(&recipient))
+            .await
+            .map_err(|error| {
+                error!(phone = %masked_phone, error = %error, "Personal WhatsApp contact verification failed");
+                AppError::WhatsAppSendFailed
+            })?;
+        if !contact_results.iter().any(|result| result.is_registered) {
+            warn!(phone = %masked_phone, "Personal WhatsApp send rejected because recipient is not registered");
+            return Err(AppError::InvalidRequest(
+                "Phone number is not registered on WhatsApp",
+            ));
+        }
+
+        let payload = self.quoted_or_plain(message, reply_to.as_deref()).await;
+        let message_id = self.client.generate_message_id();
+        let send_options = SendOptions::default().with_message_id(message_id.clone());
+        match self
+            .client
+            .send_message_with_options(recipient, payload, send_options)
+            .await
+        {
+            Ok(result) => {
+                info!(
+                    message_id = %result.message_id,
+                    phone = %masked_phone,
+                    "Personal WhatsApp message submitted to WhatsApp"
+                );
+                Ok(result.message_id)
+            }
+            Err(error) => {
+                error!(phone = %masked_phone, error = %error, "Personal WhatsApp message send failed");
+                if !self.client.is_connected() {
+                    Err(AppError::PersonalNotConnected)
+                } else {
+                    Err(AppError::WhatsAppSendFailed)
+                }
+            }
+        }
+    }
+
+    /// Sends plain text to a group JID (`...@g.us`) on the personal session.
+    /// The session must already participate in that group.
+    pub async fn send_group_text(
+        &self,
+        group_id: String,
+        message: String,
+        reply_to: Option<String>,
+    ) -> Result<String, AppError> {
+        let group_id = parse_group_id(&group_id)?;
+        if !self.client.is_connected() {
+            warn!(group_id = %group_id, "Personal WhatsApp group send rejected because it is disconnected");
+            return Err(AppError::PersonalNotConnected);
+        }
+        self.ensure_participating_group(&group_id).await?;
+        let payload = self.quoted_or_plain(message, reply_to.as_deref()).await;
+        let recipient: Jid = group_id
+            .parse()
+            .map_err(|_| AppError::InvalidRequest("Invalid group id"))?;
+        info!(group_id = %group_id, "Personal WhatsApp group message send requested");
+        let message_id = self.client.generate_message_id();
+        let send_options = SendOptions::default().with_message_id(message_id.clone());
+        match self
+            .client
+            .send_message_with_options(recipient, payload, send_options)
+            .await
+        {
+            Ok(result) => {
+                info!(
+                    message_id = %result.message_id,
+                    group_id = %group_id,
+                    "Personal WhatsApp group message submitted to WhatsApp"
+                );
+                Ok(result.message_id)
+            }
+            Err(error) => {
+                error!(group_id = %group_id, error = %error, "Personal WhatsApp group message send failed");
+                if !self.client.is_connected() {
+                    Err(AppError::PersonalNotConnected)
+                } else {
+                    Err(AppError::WhatsAppSendFailed)
+                }
+            }
+        }
+    }
+
+    async fn participating_groups(
+        &self,
+    ) -> Result<HashMap<Jid, whatsapp_rust::GroupMetadata>, AppError> {
+        if !self.client.is_connected() {
+            return Err(AppError::PersonalNotConnected);
+        }
+        self.client
+            .groups()
+            .get_participating()
+            .await
+            .map_err(|error| {
+                error!(error = %error, "Failed to list participating personal WhatsApp groups");
+                AppError::WhatsAppQueryFailed
+            })
+    }
+
+    async fn ensure_participating_group(&self, group_id: &str) -> Result<(), AppError> {
+        let jid: Jid = group_id
+            .parse()
+            .map_err(|_| AppError::InvalidRequest("Invalid group id"))?;
+        if !jid.is_group() {
+            return Err(AppError::InvalidRequest("Invalid group id"));
+        }
+        let groups = self.participating_groups().await?;
+        if groups.contains_key(&jid) {
+            Ok(())
+        } else {
+            Err(AppError::GroupNotFound)
+        }
+    }
+
+    async fn quoted_or_plain(&self, message: String, reply_to: Option<&str>) -> wa::Message {
+        let Some(reply_to) = reply_to.map(str::trim).filter(|id| !id.is_empty()) else {
+            return wa::Message::text(message);
+        };
+        let quote = self.quotes.read().await.get(reply_to).cloned();
+        match quote.and_then(|quote| message_replying_to(message.clone(), &quote)) {
+            Some(quoted) => quoted,
+            None => {
+                warn!(
+                    reply_to,
+                    "Personal reply target was not available; sending without quote"
+                );
+                wa::Message::text(message)
+            }
+        }
+    }
+}
+
+async fn remember_quote(quotes: &RwLock<HashMap<String, StoredQuote>>, ctx: &MessageContext) {
+    if ctx.info.source.is_from_me {
+        return;
+    }
+    if !ctx.info.source.is_group && !is_personal_dm(ctx.info.source.is_group, &ctx.info.source.chat)
+    {
+        return;
+    }
+    if message_text(&ctx.message).is_none() {
+        return;
+    }
+    let quote = StoredQuote {
+        message_id: ctx.info.id.clone(),
+        sender_jid: ctx.info.source.sender.to_non_ad().to_string(),
+        chat_jid: ctx.info.source.chat.to_non_ad().to_string(),
+        quoted_message: ctx.message.get_base_message().clone(),
+        created_at: Instant::now(),
+    };
+    let mut stored = quotes.write().await;
+    stored.insert(quote.message_id.clone(), quote);
+    if stored.len() <= MAX_QUOTES {
+        return;
+    }
+    let oldest = stored
+        .iter()
+        .min_by_key(|(_, quote)| quote.created_at)
+        .map(|(id, _)| id.clone());
+    if let Some(id) = oldest {
+        stored.remove(&id);
     }
 }
 

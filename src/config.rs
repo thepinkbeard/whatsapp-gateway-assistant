@@ -51,7 +51,7 @@ pub struct MediaSettings {
     pub max_bytes: usize,
 }
 
-/// Read-only personal WhatsApp session. Absent unless `PERSONAL_WHATSAPP_DATABASE_PATH` is set.
+/// Personal WhatsApp session. Absent unless `PERSONAL_WHATSAPP_DATABASE_PATH` is set.
 #[derive(Clone, Debug)]
 pub struct PersonalSettings {
     pub database_path: PathBuf,
