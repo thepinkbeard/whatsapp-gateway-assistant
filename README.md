@@ -98,8 +98,8 @@ Na primeira inicialização, consulte `GET /whatsapp/qr` com `X-API-Key` para ob
   baixadas na hora; logs nunca gravam a query string.
 
   `POST /message/contact` — protegido; envia o cartão de contato de `phone`
-  para `to`. O `waid` do vCard é o número que o WhatsApp conhece (celular
-  brasileiro sem o nono dígito). A resposta traz `message_id`, como em
+  para `to`. O `waid` do vCard é o número que o WhatsApp registrou (com ou
+  sem o nono dígito do celular brasileiro). A resposta traz `message_id`, como em
   `POST /message`:
 
   ```json
@@ -273,8 +273,11 @@ mensagens de uma conversa, da mais antiga para a mais nova:
 ```
 
 `phone` é o telefone da outra pessoa na conversa direta (no grupo, de quem
-enviou), sem o 9 depois do DDD em celular brasileiro. `from_me` true é a
-própria conta. `sender_name` vem `null` no que esta API enviou.
+enviou), sem o 9 depois do DDD em celular brasileiro. Essa forma de 12
+dígitos continua sendo a chave de histórico, whitelist, check-in e
+assistente. O envio consulta o WhatsApp e entrega no JID registrado, com
+ou sem o 9. `from_me` true é a própria conta. `sender_name` vem `null` no
+que esta API enviou.
 
 `GET /messages/chats?account=&query=&limit=` — protegido; lista conversas
 (diretas e grupos) com tráfego nas últimas 24 horas, da mais recente para a
@@ -408,6 +411,25 @@ nos dois, o check-in ganha e a resposta não vai ao plantão.
 Com `MCP_TOKEN`, as ferramentas existem em `POST /mcp` (`Authorization: Bearer <MCP_TOKEN>`), com os nomes `send_assistant_message`, `send_personal_message`, `list_personal_groups`, `send_image`, `send_contact`, `send_group_message`, `send_checkin_message`, `close_checkin_chat`, `escalate_to_oncall`, `close_assistant_chat`, `list_recent_chats` e `get_recent_messages`. `send_personal_message` envia pela sessão pessoal (`to`, `message`, `reply_to` opcional); `to` aceita telefone com DDI ou JID terminado em `@g.us`. Sem a sessão pessoal habilitada a ferramenta responde que ela não está habilitada; desconectada, que não está conectada. `send_group_message` recebe `chat_id` (`...@g.us`), `message` e `reply_to` opcional. `send_checkin_message` recebe `to`, `message` e `reply_to` opcional. `send_image` usa a mesma allowlist `MEDIA_ALLOWED_HOSTS` que `POST /message/image`; `to` aceita telefone com DDI ou JID terminado em `@g.us`. `send_contact` envia o mesmo cartão de `POST /message/contact` (`to`, `name`, `phone`). `list_recent_chats` lista conversas das últimas 24 horas (mesmos parâmetros de `GET /messages/chats`) — use `query` com o nome do grupo (ex.: `Preto no Branco`) e passe o `id` retornado em `get_recent_messages`. Na sessão pessoal, grupo só entra nessa lista quando houve envio gravado na janela; para descobrir os grupos em que o WhatsApp pessoal já participa, use `list_personal_groups` (`query` opcional, case e acento indiferentes). Cada item traz `id` (`chat_id` terminado em `@g.us`) e `name`; esse `id` serve em `send_personal_message` e `get_recent_messages`. Sem a sessão pessoal habilitada a ferramenta responde que ela não está habilitada; desconectada, que não está conectada. `get_recent_messages` lê o [histórico das últimas 24 horas](#histórico-das-últimas-24-horas) com os mesmos parâmetros de `GET /messages/recent`. O host precisa estar em `MCP_ALLOWED_HOSTS`. As ferramentas do assistente pessoal continuam exigindo a sessão pessoal. O prompt para o Grok está em [`docs/assistente-pessoal.md`](docs/assistente-pessoal.md).
 
 Exemplos prontos para a CLI do HTTPie estão em [`httpie/`](httpie/README.md).
+
+## Celular brasileiro e o nono dígito
+
+Envio por telefone não assume mais que o WhatsApp registra o celular sem o
+9. Para `55` + DDD + celular, o gateway consulta `is_on_whatsapp` com as
+duas formas (com e sem o 9) e envia para a que estiver registrada. Vale
+para texto, botões, código, vídeo, imagem, cartão, assistente, check-in e
+`send_personal_message`, nas duas sessões. Grupo (`@g.us`) e número de
+outro país seguem iguais.
+
+A consulta fica em memória por 24 horas: o registro no WhatsApp quase não
+muda nesse intervalo, e o prazo coincide com a janela do histórico.
+
+Se a consulta falhar ou a sessão estiver desconectada na hora de resolver
+o JID, entra `BR_NINTH_DIGIT_KEEP_DDDS` (padrão `11-28`): esses DDDs
+mantêm o 9, os demais tiram. Aceita lista e intervalo, por exemplo
+`11,21-28,51`. Se a consulta responder e nenhuma das duas formas estiver
+registrada, a API devolve `400` com `Phone number is not registered on
+WhatsApp`, o mesmo erro de antes.
 
 ## Transcrição de áudio (local)
 

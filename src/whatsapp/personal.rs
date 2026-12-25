@@ -22,6 +22,7 @@ use crate::{
     observer::{message_text, parse_group_id},
     transcribe::Transcriber,
     whatsapp::client::Jid,
+    whatsapp::phone::{ClientLookup, SharedPhoneResolver},
     whatsapp::service::{
         GroupSummary, StoredQuote, mask_phone, message_replying_to, summarize_participating_groups,
     },
@@ -35,6 +36,7 @@ pub struct PersonalSession {
     client: Arc<Client>,
     current_qr: Arc<RwLock<Option<String>>>,
     quotes: Arc<RwLock<HashMap<String, StoredQuote>>>,
+    phones: SharedPhoneResolver,
 }
 
 impl PersonalSession {
@@ -45,6 +47,7 @@ impl PersonalSession {
         silence: Duration,
         messages: Arc<MessageHistory>,
         transcriber: Arc<Transcriber>,
+        phones: SharedPhoneResolver,
     ) -> whatsapp_rust::anyhow::Result<(Self, BotHandle)> {
         if let Some(parent) = database_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -119,6 +122,7 @@ impl PersonalSession {
             client: handle.client(),
             current_qr,
             quotes,
+            phones,
         };
         Ok((session, handle))
     }
@@ -146,22 +150,21 @@ impl PersonalSession {
         }
 
         info!(phone = %masked_phone, "Personal WhatsApp message send requested");
-        let recipient = Jid::pn(phone.clone());
-        let contact_results = self
-            .client
-            .contacts()
-            .is_on_whatsapp(std::slice::from_ref(&recipient))
+        let resolved = self
+            .phones
+            .resolve(&ClientLookup::new(&self.client), &phone)
             .await
-            .map_err(|error| {
-                error!(phone = %masked_phone, error = %error, "Personal WhatsApp contact verification failed");
-                AppError::WhatsAppSendFailed
+            .inspect_err(|error| {
+                if matches!(
+                    error,
+                    AppError::InvalidRequest("Phone number is not registered on WhatsApp")
+                ) {
+                    warn!(phone = %masked_phone, "Personal WhatsApp send rejected because recipient is not registered");
+                } else {
+                    error!(phone = %masked_phone, error = %error, "Personal WhatsApp contact verification failed");
+                }
             })?;
-        if !contact_results.iter().any(|result| result.is_registered) {
-            warn!(phone = %masked_phone, "Personal WhatsApp send rejected because recipient is not registered");
-            return Err(AppError::InvalidRequest(
-                "Phone number is not registered on WhatsApp",
-            ));
-        }
+        let recipient = Jid::pn(resolved);
 
         let payload = self.quoted_or_plain(message, reply_to.as_deref()).await;
         let message_id = self.client.generate_message_id();

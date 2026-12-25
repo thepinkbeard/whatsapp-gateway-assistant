@@ -14,6 +14,7 @@ pub struct Config {
     pub mcp: Option<McpSettings>,
     pub media: MediaSettings,
     pub transcribe: TranscribeSettings,
+    pub br_ninth_digit_keep_ddds: crate::whatsapp::phone::KeepNinthDigitDdds,
 }
 
 /// Local whisper.cpp transcription of inbound voice notes. All fields optional
@@ -122,6 +123,8 @@ pub enum ConfigError {
     InvalidTranscribeMaxSeconds,
     #[error("WHISPER_THREADS must be a positive integer")]
     InvalidWhisperThreads,
+    #[error("{0}")]
+    InvalidBrNinthDigitKeepDdds(&'static str),
 }
 
 impl Config {
@@ -150,6 +153,10 @@ impl Config {
             env::var("MEDIA_MAX_MB").ok(),
         )?;
         let transcribe = transcribe_from_env()?;
+        let br_ninth_digit_keep_ddds = crate::whatsapp::phone::parse_keep_ninth_digit_ddds(
+            env::var("BR_NINTH_DIGIT_KEEP_DDDS").ok().as_deref(),
+        )
+        .map_err(ConfigError::InvalidBrNinthDigitKeepDdds)?;
 
         Ok(Self {
             host,
@@ -164,6 +171,7 @@ impl Config {
             mcp,
             media,
             transcribe,
+            br_ninth_digit_keep_ddds,
         })
     }
 }

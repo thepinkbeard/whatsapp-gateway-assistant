@@ -32,7 +32,7 @@ use crate::{
     history::{MessageHistory, history_path},
     observer::webhook_http_client,
     transcribe::Transcriber,
-    whatsapp::{personal::PersonalSession, service::WhatsAppService},
+    whatsapp::{personal::PersonalSession, phone::PhoneResolver, service::WhatsAppService},
 };
 
 #[derive(Clone)]
@@ -95,6 +95,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         info!("Check-in webhook is unset; send_checkin_message stays disabled");
     }
     let transcriber = Arc::new(Transcriber::new(config.transcribe.clone()));
+    let phones = Arc::new(PhoneResolver::new(config.br_ninth_digit_keep_ddds.clone()));
     if !transcriber.settings().enabled {
         info!("Inbound audio transcription is disabled");
     } else if !transcriber.settings().model_path.is_file() {
@@ -110,6 +111,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(checkin_gate.clone()),
         Arc::clone(&history),
         Arc::clone(&transcriber),
+        Arc::clone(&phones),
     )
     .await?;
     let personal = match personal_settings.clone() {
@@ -126,6 +128,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 settings.silence,
                 Arc::clone(&history),
                 Arc::clone(&transcriber),
+                Arc::clone(&phones),
             )
             .await
             {

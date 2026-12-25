@@ -343,7 +343,7 @@ impl GatewayMcp {
     }
 
     #[tool(
-        description = "Envia um cartão de contato pelo WhatsApp da Preto no Branco. to é o telefone de quem recebe, name o nome no cartão e phone o telefone do contato. O cartão aparece com o botão Conversar. O waid sem o nono dígito do celular brasileiro fica a cargo do gateway."
+        description = "Envia um cartão de contato pelo WhatsApp da Preto no Branco. to é o telefone de quem recebe, name o nome no cartão e phone o telefone do contato. O cartão aparece com o botão Conversar. O waid usa o JID que o WhatsApp registrou, com ou sem o nono dígito do celular brasileiro."
     )]
     async fn send_contact(
         &self,
