@@ -11,7 +11,7 @@ use whatsapp_rust::wacore_binary::JidExt;
 
 pub use store::{AssistantStore, DueChat, PersonalMessage, store_path};
 
-use crate::{config::InboundWebhook, error::AppError};
+use crate::{config::InboundWebhook, error::AppError, history::is_conversation};
 
 /// One turn kept for the personal assistant. Only the last `history` window is stored.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,12 +56,7 @@ pub fn unanswered_payload(due: DueChat, silence_minutes: u64) -> UnansweredPaylo
 }
 
 pub fn is_personal_dm(is_group: bool, chat: &Jid) -> bool {
-    !is_group
-        && !chat.is_group()
-        && !chat.is_newsletter()
-        && !chat.is_broadcast_list()
-        && !chat.is_status_broadcast()
-        && !chat.is_psa()
+    !is_group && !chat.is_group() && is_conversation(chat)
 }
 
 pub fn to_chrono(duration: StdDuration) -> Duration {
@@ -162,6 +157,7 @@ mod tests {
         ));
         assert!(!is_personal_dm(false, &chat_jid("120363021033254949@g.us")));
         assert!(!is_personal_dm(false, &chat_jid("status@broadcast")));
+        assert!(!is_personal_dm(false, &chat_jid("123456789@broadcast")));
         assert!(!is_personal_dm(
             false,
             &chat_jid("120363298765432100@newsletter")

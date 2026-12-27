@@ -10,7 +10,7 @@ use crate::{
     assistant::{AssistantGate, HistoryMessage, spawn_webhook, to_chrono},
     checkin::{self, CheckinGate},
     config::InboundWebhook,
-    history::{Account, MessageHistory, quoted_sender_phone},
+    history::{Account, MessageHistory, discard_if_non_conversational, quoted_sender_phone},
     whatsapp::service::normalize_phone,
 };
 
@@ -302,6 +302,9 @@ pub async fn dispatch_inbound(
     history: &MessageHistory,
     text: Option<String>,
 ) {
+    if discard_if_non_conversational(Account::Primary, ctx) {
+        return;
+    }
     if webhook.is_none() && assistant.is_none() && checkin.is_none() {
         log_inbound_discard(ctx, "unconfigured", None);
         return;

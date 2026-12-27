@@ -18,7 +18,7 @@ use whatsapp_rust::waproto::whatsapp::device_props::PlatformType;
 use crate::{
     config::InboundWebhook,
     error::AppError,
-    history::{Account, MessageHistory, NewMessage, record_seen},
+    history::{Account, MessageHistory, NewMessage, discard_if_non_conversational, record_seen},
     observer::{
         Observer, ObserverStore, SharedObserverStore, dispatch_if_watched, dispatch_inbound,
         matches_group_query, message_text, observer_store_path, parse_group_id,
@@ -259,6 +259,9 @@ impl WhatsAppService {
                 let history = Arc::clone(&history_for_messages);
                 let transcriber = Arc::clone(&transcriber);
                 async move {
+                    if discard_if_non_conversational(Account::Primary, &ctx) {
+                        return;
+                    }
                     let body = transcriber.display_text_for(&ctx).await;
                     record_seen(&history, Account::Primary, &ctx, body.as_deref()).await;
                     note_direct_message(&cues, &ctx).await;

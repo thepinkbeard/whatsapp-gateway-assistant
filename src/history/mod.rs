@@ -39,7 +39,7 @@ pub enum Account {
 }
 
 impl Account {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Primary => "primary",
             Self::Personal => "personal",
@@ -835,10 +835,38 @@ pub fn describe(message: &wa::Message) -> Option<(&'static str, String)> {
 
 /// Status, newsletters and broadcast lists are not conversations.
 pub fn is_conversation(chat: &Jid) -> bool {
+    if chat_id_is_broadcast_or_newsletter(chat) {
+        return false;
+    }
     !chat.is_newsletter()
         && !chat.is_broadcast_list()
         && !chat.is_status_broadcast()
         && !chat.is_psa()
+}
+
+/// Catch-all for `status@broadcast`, any `@broadcast` list, and `@newsletter`.
+/// The typed JID checks above stay in place; this covers a chat id whose
+/// server is broadcast or newsletter even if a helper misses the variant.
+fn chat_id_is_broadcast_or_newsletter(chat: &Jid) -> bool {
+    let id = chat.to_string();
+    id.ends_with("@broadcast") || id.ends_with("@newsletter")
+}
+
+/// Drops status, broadcast lists and newsletters before history or webhooks.
+/// Returns `true` when the event was discarded.
+pub fn discard_if_non_conversational(account: Account, ctx: &MessageContext) -> bool {
+    if is_conversation(&ctx.info.source.chat) {
+        return false;
+    }
+    info!(
+        account = account.as_str(),
+        message_id = %ctx.info.id,
+        chat_id = %ctx.info.source.chat,
+        sender_id = %ctx.info.source.sender,
+        reason = "non_conversational",
+        "Inbound event discarded"
+    );
+    true
 }
 
 /// Phone of the DM peer from chat/recipient JIDs alone (no LID cache).
@@ -1796,5 +1824,37 @@ mod tests {
         assert!(super::name_matches_query("Grande Família", Some("FAMILIA")));
         assert!(super::name_matches_query("Equipe PnB", Some("equipe")));
         assert!(!super::name_matches_query("Equipe PnB", Some("vendas")));
+    }
+
+    fn chat_jid(value: &str) -> Jid {
+        value.parse().expect("jid")
+    }
+
+    #[test]
+    fn status_broadcast_is_not_a_conversation() {
+        let chat = chat_jid("status@broadcast");
+        assert!(chat.is_status_broadcast());
+        assert!(!is_conversation(&chat));
+    }
+
+    #[test]
+    fn generic_broadcast_is_not_a_conversation() {
+        let chat = chat_jid("123456789@broadcast");
+        assert!(chat.is_broadcast_list());
+        assert!(!chat.is_status_broadcast());
+        assert!(!is_conversation(&chat));
+    }
+
+    #[test]
+    fn newsletter_is_not_a_conversation() {
+        let chat = chat_jid("120363298765432100@newsletter");
+        assert!(chat.is_newsletter());
+        assert!(!is_conversation(&chat));
+    }
+
+    #[test]
+    fn direct_and_group_chats_stay_conversations() {
+        assert!(is_conversation(&chat_jid("5551888888888@s.whatsapp.net")));
+        assert!(is_conversation(&chat_jid("120363021033254949@g.us")));
     }
 }

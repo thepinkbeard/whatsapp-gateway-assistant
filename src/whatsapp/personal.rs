@@ -18,7 +18,10 @@ use whatsapp_rust::waproto::whatsapp::device_props::PlatformType;
 use crate::{
     assistant::{AssistantStore, PersonalMessage, is_personal_dm, to_chrono},
     error::AppError,
-    history::{Account, MessageHistory, counterpart_phone, name_matches_query, record_seen},
+    history::{
+        Account, MessageHistory, counterpart_phone, discard_if_non_conversational,
+        name_matches_query, record_seen,
+    },
     observer::{message_text, parse_group_id},
     transcribe::Transcriber,
     whatsapp::client::Jid,
@@ -106,6 +109,9 @@ impl PersonalSession {
                 let transcriber = Arc::clone(&transcriber);
                 let quotes = Arc::clone(&quotes_for_messages);
                 async move {
+                    if discard_if_non_conversational(Account::Personal, &ctx) {
+                        return;
+                    }
                     let body = transcriber.display_text_for(&ctx).await;
                     if is_personal_dm(ctx.info.source.is_group, &ctx.info.source.chat) {
                         record_seen(&messages, Account::Personal, &ctx, body.as_deref()).await;

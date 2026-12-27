@@ -188,7 +188,9 @@ mensagem de texto ou áudio recebida — conversa direta ou grupo — também é
 enviada para esse endpoint, com `Authorization: Bearer <token>`. Áudio vira
 `[áudio] <transcrição>` (ou só `[áudio]` se a transcrição local falhar).
 Mensagens enviadas pela própria sessão (`from_me`) não disparam esse webhook.
-Os observers por grupo continuam independentes.
+Status (`status@broadcast`), qualquer JID `@broadcast` e `@newsletter` também
+não entram no histórico e não disparam plantão, assistente, check-in nem
+observers. O descarte fica no log. Os observers por grupo continuam independentes.
 
 ```json
 {
@@ -235,7 +237,7 @@ guarda as mensagens das duas sessões em `message_history.db`, ao lado de
   esta API enviou (texto, botões, código, vídeo, imagem);
 - na sessão pessoal: conversa direta, dos dois lados; e o que `send_personal_message` enviou a um grupo. Mensagens de grupo recebidas na sessão pessoal continuam fora do histórico.
 
-Status, newsletter, reações e edições não entram. Mídia sem legenda vira um
+Status, lista de transmissão (`@broadcast`), newsletter, reações e edições não entram. Mídia sem legenda vira um
 marcador como `[áudio]`, `[imagem]` ou `[documento: nome.pdf]`. Notas de voz
 são baixadas e transcritas localmente com whisper.cpp (português); o texto
 guardado e enviado aos webhooks fica `[áudio] <transcrição>`, ou só `[áudio]`
@@ -324,7 +326,7 @@ Com `PERSONAL_WHATSAPP_DATABASE_PATH`, o processo abre uma segunda sessão em ou
 
 Essa sessão se anuncia indisponível. Ela continua recebendo as mensagens, e o telefone principal segue com as notificações. A sessão da Preto no Branco continua se anunciando disponível.
 
-A sessão pessoal guarda só conversa direta, dos dois lados, pelas últimas `PERSONAL_HISTORY_HOURS` (padrão 24). Grupo, status e newsletter são ignorados. Se a outra pessoa escreve e ninguém responde por `PERSONAL_SILENCE_MINUTES` (padrão 15), a API faz `POST` em `PERSONAL_WEBHOOK_URL`:
+A sessão pessoal guarda só conversa direta, dos dois lados, pelas últimas `PERSONAL_HISTORY_HOURS` (padrão 24). Grupo, status, lista de transmissão e newsletter são ignorados. Se a outra pessoa escreve e ninguém responde por `PERSONAL_SILENCE_MINUTES` (padrão 15), a API faz `POST` em `PERSONAL_WEBHOOK_URL`:
 
 ```json
 {

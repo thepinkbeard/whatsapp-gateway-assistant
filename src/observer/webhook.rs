@@ -4,6 +4,7 @@ use tracing::{info, warn};
 use whatsapp_rust::prelude::{Jid, MessageContext};
 
 use super::{Observer, ObserverStore};
+use crate::history::{Account, discard_if_non_conversational};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct GroupMessagePayload {
@@ -74,6 +75,9 @@ pub async fn dispatch_if_watched(
     ctx: &MessageContext,
     text: Option<String>,
 ) {
+    if discard_if_non_conversational(Account::Primary, ctx) {
+        return;
+    }
     if !ctx.info.source.is_group {
         return;
     }
