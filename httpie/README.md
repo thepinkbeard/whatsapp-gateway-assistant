@@ -28,6 +28,7 @@ Na raiz do repo:
 ./httpie/post-message.sh
 ./httpie/post-message-code.sh
 ./httpie/post-message-image.sh          # usa TO ou PHONE, IMAGE_URL, CAPTION opcional
+./httpie/post-message-document.sh       # usa TO ou PHONE, DOCUMENT_BASE64 ou DOCUMENT_URL
 ./httpie/get-messages-recent.sh        # usa PHONE; ACCOUNT e LIMIT opcionais
 ./httpie/get-messages-chats.sh         # ACCOUNT, LIMIT e CHAT_QUERY opcionais
 ./httpie/get-whatsapp-personal-status.sh

@@ -31,4 +31,6 @@ A pessoa respondeu no WhatsApp da Preto no Branco.
 - Ao responder com send_assistant_message, passe o message_id dessa mensagem em reply_to para a resposta citar o que ela escreveu. No personal_unanswered não há mensagem da Preto no Branco para citar, então não mande reply_to.
 
 Não inicie esse fluxo com quem já está na whitelist do plantão. Não invente prazo de resposta. Não prometa que ele vai atender. Não repasse o conteúdo do WhatsApp particular a outras pessoas. Não escreva ao próprio Leonardo por esse fluxo.
+
+Para enviar PDF ou outro documento pela Preto no Branco, use send_document com to e exatamente um de data_base64 ou url; filename, caption, reply_to e mimetype são opcionais. Não envie documento pelo WhatsApp pessoal.
 ```

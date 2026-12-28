@@ -90,6 +90,25 @@ pub struct ImageMessageRequest {
     pub reply_to: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct DocumentMessageRequest {
+    pub to: String,
+    /// Document bytes as standard base64, optionally prefixed with a data URL.
+    #[serde(default)]
+    pub data_base64: Option<String>,
+    /// HTTPS URL of a document on a host listed in `MEDIA_ALLOWED_HOSTS`.
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub caption: Option<String>,
+    #[serde(default)]
+    pub reply_to: Option<String>,
+    #[serde(default)]
+    pub mimetype: Option<String>,
+}
+
 #[derive(Serialize)]
 pub struct MessageResponse {
     pub success: bool,
@@ -363,6 +382,99 @@ pub async fn perform_send_image(
     }
 }
 
+pub async fn send_document_message(
+    State(state): State<AppState>,
+    request: Result<Json<DocumentMessageRequest>, JsonRejection>,
+) -> Result<Json<MessageResponse>, AppError> {
+    let request = request
+        .map_err(|_| AppError::InvalidRequest("Invalid JSON body"))?
+        .0;
+    let message_id = perform_send_document(
+        &state,
+        &request.to,
+        request.data_base64.as_deref(),
+        request.url.as_deref(),
+        request.filename,
+        request.caption,
+        request.reply_to.as_deref(),
+        request.mimetype.as_deref(),
+    )
+    .await?;
+    Ok(Json(MessageResponse {
+        success: true,
+        message_id,
+    }))
+}
+
+/// Shared by HTTP `POST /message/document` and the MCP `send_document` tool.
+#[allow(clippy::too_many_arguments)]
+pub async fn perform_send_document(
+    state: &AppState,
+    to: &str,
+    data_base64: Option<&str>,
+    url: Option<&str>,
+    filename: Option<String>,
+    caption: Option<String>,
+    reply_to: Option<&str>,
+    mimetype: Option<&str>,
+) -> Result<String, AppError> {
+    let destination = parse_message_destination(to)?;
+    let caption = media::validate_caption(caption)?;
+    let source = media::document_source(data_base64, url)?;
+    let (bytes, hinted_mimetype, hinted_filename) = match source {
+        media::DocumentSource::Base64(data) => {
+            let (bytes, data_url_mime) =
+                media::decode_document_base64(&data, media::DOCUMENT_MAX_BYTES)?;
+            (bytes, data_url_mime, None)
+        }
+        media::DocumentSource::Url(url) => {
+            let parsed = media::validate_media_url(&url, &state.media)?;
+            let hinted_filename = media::filename_from_url(&parsed);
+            let document =
+                media::download_media(&state.http, parsed, &state.media, MediaKind::Document)
+                    .await?;
+            (document.bytes, Some(document.content_type), hinted_filename)
+        }
+    };
+    let prepared = media::prepare_document(
+        bytes,
+        mimetype,
+        filename.as_deref(),
+        hinted_mimetype.as_deref(),
+        hinted_filename.as_deref(),
+        media::DOCUMENT_MAX_BYTES,
+    )?;
+    let reply_to = reply_to.map(str::to_owned);
+    match destination {
+        MessageDestination::Phone(phone) => {
+            state
+                .whatsapp
+                .send_document(
+                    phone,
+                    prepared.bytes,
+                    caption,
+                    prepared.mimetype,
+                    prepared.filename,
+                    reply_to,
+                )
+                .await
+        }
+        MessageDestination::Group(group_id) => {
+            state
+                .whatsapp
+                .send_group_document(
+                    group_id,
+                    prepared.bytes,
+                    caption,
+                    prepared.mimetype,
+                    prepared.filename,
+                    reply_to,
+                )
+                .await
+        }
+    }
+}
+
 fn validate_buttons(buttons: &[ButtonRequest]) -> Result<(), AppError> {
     if buttons.is_empty() || buttons.len() > 3 {
         return Err(AppError::InvalidRequest("Send one to three buttons"));
@@ -421,9 +533,9 @@ mod tests {
     use tower::ServiceExt;
 
     use super::{
-        ButtonRequest, ContactCardRequest, ImageMessageRequest, MessageDestination, MessageRequest,
-        contact_card_args, delivery_status_response, parse_message_destination, validate_buttons,
-        validate_contact_name, validate_copy_code,
+        ButtonRequest, ContactCardRequest, DocumentMessageRequest, ImageMessageRequest,
+        MessageDestination, MessageRequest, contact_card_args, delivery_status_response,
+        parse_message_destination, validate_buttons, validate_contact_name, validate_copy_code,
     };
     use crate::{
         error::AppError,
@@ -474,6 +586,52 @@ mod tests {
         );
         assert_eq!(request.caption.as_deref(), Some("Pessoa na garagem"));
         assert_eq!(request.reply_to.as_deref(), Some("3EB0ABC"));
+    }
+
+    #[test]
+    fn document_request_carries_base64_and_optional_fields() {
+        let json = r#"{
+            "to": "5551999999999",
+            "data_base64": "JVBERi0xLjQK",
+            "filename": "contrato.pdf",
+            "caption": "Contrato",
+            "reply_to": "3EB0ABC",
+            "mimetype": "application/pdf"
+        }"#;
+        let request: DocumentMessageRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(request.to, "5551999999999");
+        assert_eq!(request.data_base64.as_deref(), Some("JVBERi0xLjQK"));
+        assert!(request.url.is_none());
+        assert_eq!(request.filename.as_deref(), Some("contrato.pdf"));
+        assert_eq!(request.caption.as_deref(), Some("Contrato"));
+        assert_eq!(request.reply_to.as_deref(), Some("3EB0ABC"));
+        assert_eq!(request.mimetype.as_deref(), Some("application/pdf"));
+    }
+
+    #[test]
+    fn document_destination_routes_phone_and_group_jid() {
+        assert_eq!(
+            parse_message_destination("5551999999999").unwrap(),
+            MessageDestination::Phone("555199999999".to_owned())
+        );
+        assert_eq!(
+            parse_message_destination("120363021033254949@g.us").unwrap(),
+            MessageDestination::Group("120363021033254949@g.us".to_owned())
+        );
+        let request: DocumentMessageRequest = serde_json::from_str(
+            r#"{
+                "to": "120363021033254949@g.us",
+                "url": "https://ha.example.com/contrato.pdf",
+                "reply_to": "3EB0ABC"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(request.to, "120363021033254949@g.us");
+        assert_eq!(
+            parse_message_destination(&request.to).unwrap(),
+            MessageDestination::Group("120363021033254949@g.us".to_owned())
+        );
+        assert!(parse_message_destination("5551999999999@s.whatsapp.net").is_err());
     }
 
     #[test]

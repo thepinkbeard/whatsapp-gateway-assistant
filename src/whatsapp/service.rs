@@ -550,6 +550,129 @@ impl WhatsAppService {
         self.send_message(phone, message, sent).await
     }
 
+    /// Encrypts and uploads a document to WhatsApp's CDN, then sends it with
+    /// optional caption, filename and mimetype. When `reply_to` matches a
+    /// remembered inbound DM, the document quotes that message.
+    pub async fn send_document(
+        &self,
+        phone: String,
+        document: Vec<u8>,
+        caption: Option<String>,
+        mimetype: String,
+        filename: String,
+        reply_to: Option<String>,
+    ) -> Result<String, AppError> {
+        let masked_phone = mask_phone(&phone);
+        let (message, sent) = self
+            .uploaded_document_message(
+                document,
+                caption,
+                mimetype,
+                filename,
+                reply_to,
+                ImageUploadTarget::Phone(&masked_phone),
+            )
+            .await?;
+        self.send_message(phone, message, sent).await
+    }
+
+    /// Encrypts and uploads a document, then sends it to a group JID (`...@g.us`).
+    /// The session must already participate in that group. `caption` and
+    /// `reply_to` are optional; a group quote uses the original author without
+    /// the device suffix, same as [`Self::send_group_image`].
+    pub async fn send_group_document(
+        &self,
+        group_id: String,
+        document: Vec<u8>,
+        caption: Option<String>,
+        mimetype: String,
+        filename: String,
+        reply_to: Option<String>,
+    ) -> Result<String, AppError> {
+        let group_id = parse_group_id(&group_id)?;
+        self.ensure_participating_group(&group_id).await?;
+        let (message, sent) = self
+            .uploaded_document_message(
+                document,
+                caption,
+                mimetype,
+                filename,
+                reply_to,
+                ImageUploadTarget::Group(&group_id),
+            )
+            .await?;
+        self.send_group_message(group_id, message, sent).await
+    }
+
+    async fn uploaded_document_message(
+        &self,
+        document: Vec<u8>,
+        caption: Option<String>,
+        mimetype: String,
+        filename: String,
+        reply_to: Option<String>,
+        target: ImageUploadTarget<'_>,
+    ) -> Result<(wa::Message, Sent), AppError> {
+        if !self.client.is_connected() {
+            match target {
+                ImageUploadTarget::Phone(phone) => {
+                    warn!(phone = %phone, "WhatsApp document rejected because it is disconnected");
+                }
+                ImageUploadTarget::Group(group_id) => {
+                    warn!(group_id = %group_id, "WhatsApp document rejected because it is disconnected");
+                }
+            }
+            return Err(AppError::WhatsAppNotConnected);
+        }
+        let size = document.len();
+        let upload = self
+            .client
+            .upload(
+                document,
+                whatsapp_rust::wacore::download::MediaType::Document,
+                whatsapp_rust::upload::UploadOptions::default(),
+            )
+            .await
+            .map_err(|error| {
+                match target {
+                    ImageUploadTarget::Phone(phone) => {
+                        error!(phone = %phone, size, error = %error, "WhatsApp document upload failed");
+                    }
+                    ImageUploadTarget::Group(group_id) => {
+                        error!(group_id = %group_id, size, error = %error, "WhatsApp document upload failed");
+                    }
+                }
+                AppError::WhatsAppSendFailed
+            })?;
+        match target {
+            ImageUploadTarget::Phone(phone) => {
+                info!(phone = %phone, size, "WhatsApp document uploaded");
+            }
+            ImageUploadTarget::Group(group_id) => {
+                info!(group_id = %group_id, size, "WhatsApp document uploaded");
+            }
+        }
+        let context_info = self.quote_context(reply_to.as_deref()).await;
+        let sent = Sent::new(
+            "document",
+            caption
+                .clone()
+                .unwrap_or_else(|| format!("[documento: {filename}]")),
+        );
+        let message = whatsapp_rust::media::document_message(
+            upload,
+            whatsapp_rust::media::DocumentOptions {
+                caption,
+                mimetype: Some(mimetype),
+                file_name: Some(filename),
+                title: None,
+                context_info,
+                ..Default::default()
+            },
+        );
+        Ok((message, sent))
+    }
+
     /// Encrypts and uploads an image, then sends it to a group JID (`...@g.us`).
     /// The session must already participate in that group. `caption` and
     /// `reply_to` are optional; a group quote uses the original author without
@@ -811,7 +934,7 @@ impl WhatsAppService {
             None => {
                 warn!(
                     reply_to,
-                    "Reply target was not available; sending image without quote"
+                    "Reply target was not available; sending without quote"
                 );
                 None
             }

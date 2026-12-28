@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use axum::{
     Router,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::{HeaderMap, Request, StatusCode, header::HeaderName},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -216,6 +216,11 @@ fn protected_router(personal_enabled: bool, api_key: Arc<str>) -> Router<AppStat
         .route("/message/video", post(api::messages::send_video_message))
         .route("/message/image", post(api::messages::send_image_message))
         .route(
+            "/message/document",
+            post(api::messages::send_document_message)
+                .layer(DefaultBodyLimit::max(media::DOCUMENT_MAX_BODY_BYTES)),
+        )
+        .route(
             "/message/contact",
             post(api::messages::send_contact_message),
         )
@@ -386,6 +391,58 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(authorized.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn document_route_accepts_a_json_body_larger_than_two_megabytes() {
+        async fn accept(
+            axum::Json(_request): axum::Json<crate::api::messages::DocumentMessageRequest>,
+        ) -> StatusCode {
+            StatusCode::NO_CONTENT
+        }
+
+        let default_app = Router::new().route("/message/document", axum::routing::post(accept));
+        let raised_app = Router::new().route(
+            "/message/document",
+            axum::routing::post(accept).layer(axum::extract::DefaultBodyLimit::max(
+                crate::media::DOCUMENT_MAX_BODY_BYTES,
+            )),
+        );
+        let payload = "A".repeat(3 * 1024 * 1024);
+        let body = serde_json::json!({
+            "to": "5551999999999",
+            "data_base64": payload
+        })
+        .to_string();
+        assert!(body.len() > 2 * 1024 * 1024);
+        assert!(body.len() < crate::media::DOCUMENT_MAX_BODY_BYTES);
+
+        let rejected = default_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/message/document")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let accepted = raised_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/message/document")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(accepted.status(), StatusCode::NO_CONTENT);
+        assert_ne!(accepted.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[tokio::test]

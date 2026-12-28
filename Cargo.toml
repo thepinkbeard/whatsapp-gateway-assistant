@@ -34,3 +34,4 @@ whatsapp-rust = { path = "third_party/whatsapp-rust", default-features = false, 
     "tokio-native",
     "signal",
 ] }
+base64 = "0.22"
