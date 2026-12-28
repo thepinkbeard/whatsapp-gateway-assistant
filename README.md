@@ -262,6 +262,7 @@ observers. O descarte fica no log. Os observers por grupo continuam independente
   "timestamp": "2026-09-02T11:00:00+00:00",
   "mentioned_me": false,
   "mentioned_jids": [],
+  "replied_to_me": false,
   "quote": null,
   "has_media": false,
   "media_type": null,
@@ -279,7 +280,13 @@ legenda dispara o webhook com o mesmo marcador do histórico, por exemplo
 
 `mentioned_me` é `true` quando `mentioned_jids` inclui o telefone ou o LID da
 conta da Preto no Branco. `mentioned_jids` é a lista crua do WhatsApp (pode
-vir vazia). `quote` é `null` quando a mensagem não cita outra; senão:
+vir vazia). `replied_to_me` é `true` só em grupo, quando a mensagem cita uma
+mensagem enviada pela própria sessão da Preto no Branco — o `sender_id` da
+citação casa com o JID de telefone ou o LID da conta, ou o `sender_phone` casa
+com o telefone (incluindo o par com e sem o nono dígito brasileiro). Mensagem
+enviada pela própria sessão (`from_me`) não dispara o webhook. `mentioned_me`
+continua independente: menção e resposta podem vir juntas. `quote` é `null`
+quando a mensagem não cita outra; senão:
 
 ```json
 {
@@ -476,6 +483,7 @@ webhook de plantão.
     "timestamp": "2026-09-02T11:00:00+00:00",
     "mentioned_me": false,
     "mentioned_jids": [],
+    "replied_to_me": false,
     "quote": null,
     "has_media": false,
     "media_type": null,
