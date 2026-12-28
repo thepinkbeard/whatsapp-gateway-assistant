@@ -262,7 +262,10 @@ impl WhatsAppService {
                     if discard_if_non_conversational(Account::Primary, &ctx) {
                         return;
                     }
-                    let body = transcriber.display_text_for(&ctx).await;
+                    let body = transcriber
+                        .display_text_for(&ctx)
+                        .await
+                        .or_else(|| crate::inbound_media::media_placeholder(&ctx.message));
                     record_seen(&history, Account::Primary, &ctx, body.as_deref()).await;
                     note_direct_message(&cues, &ctx).await;
                     dispatch_if_watched(&observers, &http, &ctx, body.clone()).await;
@@ -296,6 +299,26 @@ impl WhatsAppService {
 
     pub fn is_connected(&self) -> bool {
         self.client.is_connected()
+    }
+
+    /// Downloads and decrypts inbound media from WhatsApp's CDN using stored keys.
+    pub async fn download_inbound_media(
+        &self,
+        params: &whatsapp_rust::download::DownloadParams,
+    ) -> Result<Vec<u8>, AppError> {
+        if !self.is_connected() {
+            return Err(AppError::WhatsAppNotConnected);
+        }
+        self.client
+            .download_from_params(params)
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    error = %crate::media::redact_urls_in_text(&error.to_string()),
+                    "Inbound WhatsApp media download failed"
+                );
+                AppError::MediaDownloadFailed
+            })
     }
 
     pub async fn current_qr(&self) -> Option<String> {

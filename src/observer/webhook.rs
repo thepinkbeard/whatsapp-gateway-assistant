@@ -4,7 +4,10 @@ use tracing::{info, warn};
 use whatsapp_rust::prelude::{Jid, MessageContext};
 
 use super::{Observer, ObserverStore};
-use crate::history::{Account, discard_if_non_conversational};
+use crate::{
+    history::{Account, discard_if_non_conversational},
+    inbound_media::{MediaMeta, extract_meta},
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct GroupMessagePayload {
@@ -17,6 +20,8 @@ pub struct GroupMessagePayload {
     pub text: String,
     pub timestamp: String,
     pub from_me: bool,
+    #[serde(flatten)]
+    pub media: MediaMeta,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -40,6 +45,7 @@ pub fn build_payload(
         text,
         timestamp,
         from_me,
+        media: MediaMeta::none(),
     }
 }
 
@@ -90,7 +96,7 @@ pub async fn dispatch_if_watched(
         return;
     };
 
-    let payload = build_payload(
+    let mut payload = build_payload(
         ctx.info.id.clone(),
         group_id,
         ctx.info.source.sender.to_string(),
@@ -100,6 +106,7 @@ pub async fn dispatch_if_watched(
         ctx.info.timestamp.to_rfc3339(),
         ctx.info.source.is_from_me,
     );
+    payload.media = extract_meta(&ctx.message);
     dispatch_webhook(http.clone(), observer, payload);
 }
 
@@ -145,6 +152,7 @@ pub fn dispatch_webhook(http: Client, observer: Observer, payload: GroupMessageP
 #[cfg(test)]
 mod tests {
     use super::{build_payload, phone_from_jids};
+    use crate::inbound_media::MediaMeta;
     use whatsapp_rust::prelude::Jid;
 
     #[test]
@@ -187,7 +195,12 @@ mod tests {
                 "sender_name": "Ana",
                 "text": "olá",
                 "timestamp": "2026-09-02T11:00:00+00:00",
-                "from_me": false
+                "from_me": false,
+                "has_media": false,
+                "media_type": null,
+                "filename": null,
+                "mimetype": null,
+                "size": null
             })
         );
     }
@@ -206,5 +219,34 @@ mod tests {
         );
         let json = serde_json::to_value(&payload).expect("json");
         assert_eq!(json["sender_phone"], serde_json::Value::Null);
+        assert_eq!(json["has_media"], false);
+    }
+
+    #[test]
+    fn serializes_document_fields_on_group_payload() {
+        let mut payload = build_payload(
+            "3EB0DOC".to_owned(),
+            "120363021033254949@g.us".to_owned(),
+            "140535792717872:80@lid".to_owned(),
+            Some("5551999999999".to_owned()),
+            "Ana".to_owned(),
+            "[documento: contrato.pdf]".to_owned(),
+            "2026-09-02T11:00:00+00:00".to_owned(),
+            false,
+        );
+        payload.media = MediaMeta {
+            has_media: true,
+            media_type: Some("document".to_owned()),
+            filename: Some("contrato.pdf".to_owned()),
+            mimetype: Some("application/pdf".to_owned()),
+            size: Some(4096),
+        };
+        let json = serde_json::to_value(&payload).expect("json");
+        assert_eq!(json["event"], "group_message");
+        assert_eq!(json["has_media"], true);
+        assert_eq!(json["media_type"], "document");
+        assert_eq!(json["filename"], "contrato.pdf");
+        assert_eq!(json["mimetype"], "application/pdf");
+        assert_eq!(json["size"], 4096);
     }
 }

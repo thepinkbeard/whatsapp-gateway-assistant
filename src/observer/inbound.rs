@@ -11,6 +11,7 @@ use crate::{
     checkin::{self, CheckinGate},
     config::InboundWebhook,
     history::{Account, MessageHistory, discard_if_non_conversational, quoted_sender_phone},
+    inbound_media::{MediaMeta, extract_meta},
     whatsapp::service::normalize_phone,
 };
 
@@ -36,6 +37,8 @@ pub struct InboundMessagePayload {
     pub mentioned_me: bool,
     pub mentioned_jids: Vec<String>,
     pub quote: Option<QuotedMessagePayload>,
+    #[serde(flatten)]
+    pub media: MediaMeta,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -91,7 +94,12 @@ pub fn build_inbound_payload_with_context(
         mentioned_me,
         mentioned_jids,
         quote,
+        media: MediaMeta::none(),
     }
+}
+
+pub fn apply_media(payload: &mut InboundMessagePayload, media: MediaMeta) {
+    payload.media = media;
 }
 
 pub fn message_text(message: &WaMessage) -> Option<String> {
@@ -327,7 +335,7 @@ pub async fn dispatch_inbound(
     let mentioned_jids = mentioned_jids(&ctx.message);
     let mentioned_me = mentioned_account(ctx, &mentioned_jids).await;
     let quote = quoted_context(ctx, history).await;
-    let payload = build_inbound_payload_with_context(
+    let mut payload = build_inbound_payload_with_context(
         ctx.info.id.clone(),
         ctx.info.source.is_group,
         ctx.info.source.chat.to_string(),
@@ -340,6 +348,7 @@ pub async fn dispatch_inbound(
         mentioned_jids,
         quote,
     );
+    apply_media(&mut payload, extract_meta(&ctx.message));
     if !payload.is_group
         && let Some(phone) = payload.sender_phone.clone()
     {
@@ -719,7 +728,7 @@ mod tests {
     use whatsapp_rust::prelude::{MessageExt, MessageField};
 
     use super::{
-        InboundRoute, QuotedMessagePayload, build_inbound_payload, button_reply_text,
+        InboundRoute, QuotedMessagePayload, apply_media, build_inbound_payload, button_reply_text,
         inbound_route, jid_matches_account, mentioned_jids, message_shape, message_text,
         quoted_stanza_id, should_divert, synthetic_oncall_message, unwrap_inbound_message,
     };
@@ -969,6 +978,7 @@ mod tests {
         assert_eq!(json["mentioned_me"], false);
         assert_eq!(json["mentioned_jids"], serde_json::json!([]));
         assert_eq!(json["quote"], serde_json::Value::Null);
+        assert_eq!(json["has_media"], false);
         assert!(
             json["message_id"]
                 .as_str()
@@ -1004,7 +1014,12 @@ mod tests {
                 "timestamp": "2026-09-02T11:00:00+00:00",
                 "mentioned_me": false,
                 "mentioned_jids": [],
-                "quote": null
+                "quote": null,
+                "has_media": false,
+                "media_type": null,
+                "filename": null,
+                "mimetype": null,
+                "size": null
             })
         );
     }
@@ -1037,6 +1052,39 @@ mod tests {
         );
         assert_eq!(json["quote"]["message_id"], "3EB0QUOTE");
         assert_eq!(json["quote"]["text"], "alguém viu o alerta?");
+        assert_eq!(json["has_media"], false);
+    }
+
+    #[test]
+    fn serializes_document_attachment_fields_on_inbound_payload() {
+        let mut payload = build_inbound_payload(
+            "3EB0DOC".to_owned(),
+            true,
+            "120363021033254949@g.us".to_owned(),
+            "140535792717872:80@lid".to_owned(),
+            Some("5551999999999".to_owned()),
+            "Ana".to_owned(),
+            "[documento: contrato.pdf]".to_owned(),
+            "2026-09-02T11:00:00+00:00".to_owned(),
+        );
+        apply_media(
+            &mut payload,
+            crate::inbound_media::MediaMeta {
+                has_media: true,
+                media_type: Some("document".to_owned()),
+                filename: Some("contrato.pdf".to_owned()),
+                mimetype: Some("application/pdf".to_owned()),
+                size: Some(2048),
+            },
+        );
+        let json = serde_json::to_value(&payload).expect("json");
+        assert_eq!(json["has_media"], true);
+        assert_eq!(json["media_type"], "document");
+        assert_eq!(json["filename"], "contrato.pdf");
+        assert_eq!(json["mimetype"], "application/pdf");
+        assert_eq!(json["size"], 2048);
+        assert_eq!(json["event"], "inbound_message");
+        assert_eq!(json["text"], "[documento: contrato.pdf]");
     }
 
     #[test]

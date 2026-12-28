@@ -188,6 +188,18 @@ struct CloseCheckinParams {
     to: String,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+struct DownloadMediaParams {
+    /// Id da mensagem recebida na sessão da Preto no Branco.
+    message_id: String,
+    /// Telefone com DDI, ou chat_id de grupo (@g.us). Opcional; confere se a mensagem é desse chat.
+    #[serde(default)]
+    chat: Option<String>,
+    /// Só primary. Vazio: primary. personal não baixa mídia.
+    #[serde(default)]
+    account: Option<String>,
+}
+
 #[tool_router]
 impl GatewayMcp {
     #[tool(
@@ -224,7 +236,7 @@ impl GatewayMcp {
     }
 
     #[tool(
-        description = "Lê as últimas mensagens de uma conversa, das últimas 24 horas, da mais antiga para a mais nova. chat é o telefone com DDI (conversa direta) ou o chat_id de um grupo (@g.us). Para descobrir o id de um grupo pelo nome, chame list_recent_chats (Preto no Branco) ou list_personal_groups (WhatsApp pessoal). Traz os dois lados: from_me true é a própria conta (o Leonardo no particular, a Preto no Branco na primary, inclusive o que você enviou). account diz de qual WhatsApp veio cada mensagem. Mídia sem legenda aparece como [áudio], [imagem] etc. Use antes de responder para ter o contexto inteiro, não só a última mensagem."
+        description = "Lê as últimas mensagens de uma conversa, das últimas 24 horas, da mais antiga para a mais nova. chat é o telefone com DDI (conversa direta) ou o chat_id de um grupo (@g.us). Para descobrir o id de um grupo pelo nome, chame list_recent_chats (Preto no Branco) ou list_personal_groups (WhatsApp pessoal). Traz os dois lados: from_me true é a própria conta (o Leonardo no particular, a Preto no Branco na primary, inclusive o que você enviou). account diz de qual WhatsApp veio cada mensagem. Mídia sem legenda aparece como [áudio], [imagem] etc. Cada item traz has_media, media_type, filename, mimetype e size quando a mensagem recebida na primary tem anexo. Use antes de responder para ter o contexto inteiro, não só a última mensagem. Para baixar o arquivo, chame download_media com o message_id."
     )]
     async fn get_recent_messages(
         &self,
@@ -239,6 +251,26 @@ impl GatewayMcp {
         .await
         {
             Ok(messages) => json_ok(&json!({ "chat": params.chat, "messages": messages })),
+            Err(error) => tool_error(error.to_string()),
+        }
+    }
+
+    #[tool(
+        description = "Baixa e descriptografa a mídia recebida no WhatsApp da Preto no Branco (grupo @g.us ou conversa direta). message_id é o id da mensagem. chat é opcional (telefone ou @g.us) e confere o chat. account, se vier, precisa ser primary. Devolve data_base64, filename, mimetype, size e media_type. Limite: 20 MB decodificados. Só mensagens das últimas 24 horas. Não envia nada pelo WhatsApp."
+    )]
+    async fn download_media(
+        &self,
+        Parameters(params): Parameters<DownloadMediaParams>,
+    ) -> Result<CallToolResult, McpError> {
+        match messages::perform_download_media(
+            &self.state,
+            &params.message_id,
+            params.chat.as_deref(),
+            params.account.as_deref(),
+        )
+        .await
+        {
+            Ok(media) => json_ok(&media),
             Err(error) => tool_error(error.to_string()),
         }
     }
@@ -471,8 +503,8 @@ fn tool_error(message: impl Into<String>) -> Result<CallToolResult, McpError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ListPersonalGroupsParams, SendCheckinParams, SendContactParams, SendDocumentParams,
-        SendGroupParams, SendImageParams, SendPersonalParams,
+        DownloadMediaParams, ListPersonalGroupsParams, SendCheckinParams, SendContactParams,
+        SendDocumentParams, SendGroupParams, SendImageParams, SendPersonalParams,
     };
     use axum::{Router, body::Body, http::Request};
     use rmcp::{
@@ -938,6 +970,49 @@ mod tests {
             description.contains("acento"),
             "list_personal_groups must mention accent-insensitive filter: {description}"
         );
+    }
+
+    #[test]
+    fn download_media_schema_exposes_message_id_and_optional_chat() {
+        let schema = schema_for!(DownloadMediaParams);
+        let json = serde_json::to_value(schema).expect("schema json");
+        let properties = json
+            .pointer("/properties")
+            .and_then(Value::as_object)
+            .expect("properties");
+        for key in ["message_id", "chat", "account"] {
+            assert!(
+                properties.contains_key(key),
+                "missing schema property {key}"
+            );
+        }
+        let required = json
+            .pointer("/required")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            required
+                .iter()
+                .any(|value| value.as_str() == Some("message_id"))
+        );
+        assert!(!required.iter().any(|value| value.as_str() == Some("chat")));
+        assert!(
+            !required
+                .iter()
+                .any(|value| value.as_str() == Some("account"))
+        );
+    }
+
+    #[test]
+    fn download_media_params_deserialize_optional_fields() {
+        let params: DownloadMediaParams = serde_json::from_value(serde_json::json!({
+            "message_id": "3EB0DOC"
+        }))
+        .unwrap();
+        assert_eq!(params.message_id, "3EB0DOC");
+        assert!(params.chat.is_none());
+        assert!(params.account.is_none());
     }
 
     #[test]

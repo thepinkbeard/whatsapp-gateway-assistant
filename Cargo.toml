@@ -20,6 +20,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+base64 = "0.22"
 # Local patch of whatsapp-rust 0.7.0. The published crate fans a
 # DeviceSentMessage out to this account's other devices, but encrypts it on
 # the LID address while the primary phone's ratchet still lives under the
@@ -34,4 +35,3 @@ whatsapp-rust = { path = "third_party/whatsapp-rust", default-features = false, 
     "tokio-native",
     "signal",
 ] }
-base64 = "0.22"

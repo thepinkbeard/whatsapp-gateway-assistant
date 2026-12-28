@@ -1,12 +1,15 @@
 use axum::{
     Json,
-    extract::{Path, State, rejection::JsonRejection},
+    extract::{Path, Query, State, rejection::JsonRejection},
 };
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     AppState,
     error::AppError,
+    history::{Account, ChatFilter, parse_account},
+    inbound_media::{DownloadedInboundMedia, declared_size, encode_download, ensure_within_limit},
     media::{self, MediaKind},
     observer::parse_group_id,
     whatsapp::service::{DeliveryStatus, normalize_phone},
@@ -245,6 +248,93 @@ pub async fn message_status(
 ) -> Result<Json<MessageStatusResponse>, AppError> {
     let status = state.whatsapp.message_delivery_status(&message_id).await;
     delivery_status_response(message_id, status)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MediaQuery {
+    #[serde(default)]
+    pub chat: Option<String>,
+    #[serde(default)]
+    pub account: Option<String>,
+}
+
+pub async fn message_media(
+    State(state): State<AppState>,
+    Path(message_id): Path<String>,
+    Query(query): Query<MediaQuery>,
+) -> Result<Json<DownloadedInboundMedia>, AppError> {
+    let media = perform_download_media(
+        &state,
+        &message_id,
+        query.chat.as_deref(),
+        query.account.as_deref(),
+    )
+    .await?;
+    Ok(Json(media))
+}
+
+/// Shared by HTTP `GET /message/{id}/media` and the MCP `download_media` tool.
+/// Only the primary session is supported. Keys live in the 24-hour history.
+pub async fn perform_download_media(
+    state: &AppState,
+    message_id: &str,
+    chat: Option<&str>,
+    account: Option<&str>,
+) -> Result<DownloadedInboundMedia, AppError> {
+    let message_id = message_id.trim();
+    if message_id.is_empty() {
+        return Err(AppError::InvalidRequest("message_id must not be empty"));
+    }
+    let media =
+        resolve_media_for_download(&state.history, message_id, chat, account, Utc::now()).await?;
+    if let Some(size) = declared_size(&media) {
+        ensure_within_limit(size)?;
+    }
+    let params = media.download_params()?;
+    let bytes = state.whatsapp.download_inbound_media(&params).await?;
+    encode_download(message_id.to_owned(), &media, bytes)
+}
+
+/// Finds stored CDN keys for a received primary-session message.
+pub async fn resolve_media_for_download(
+    history: &crate::history::MessageHistory,
+    message_id: &str,
+    chat: Option<&str>,
+    account: Option<&str>,
+    now: chrono::DateTime<Utc>,
+) -> Result<crate::inbound_media::StoredMedia, AppError> {
+    let account = match parse_account(account)? {
+        None | Some(Account::Primary) => Account::Primary,
+        Some(Account::Personal) => return Err(AppError::MediaPrimaryOnly),
+    };
+    let stored = history
+        .message_by_id(account, message_id, now)
+        .await?
+        .ok_or(AppError::MessageNotFound)?;
+    if let Some(chat) = chat.map(str::trim).filter(|value| !value.is_empty())
+        && !message_matches_chat(&stored, chat)?
+    {
+        return Err(AppError::MessageNotFound);
+    }
+    if stored.from_me {
+        return Err(AppError::MessageHasNoMedia);
+    }
+    history
+        .media_by_id(account, message_id, now)
+        .await?
+        .ok_or(AppError::MessageHasNoMedia)
+}
+
+fn message_matches_chat(
+    stored: &crate::history::StoredMessage,
+    chat: &str,
+) -> Result<bool, AppError> {
+    match ChatFilter::parse(chat)? {
+        ChatFilter::Phone(phone) => Ok(!stored.is_group
+            && (stored.phone.as_deref() == Some(phone.as_str())
+                || stored.chat_id.starts_with(&phone))),
+        ChatFilter::ChatId(chat_id) => Ok(stored.chat_id == chat_id),
+    }
 }
 
 fn delivery_status_response(
@@ -535,13 +625,17 @@ mod tests {
     use super::{
         ButtonRequest, ContactCardRequest, DocumentMessageRequest, ImageMessageRequest,
         MessageDestination, MessageRequest, contact_card_args, delivery_status_response,
-        parse_message_destination, validate_buttons, validate_contact_name, validate_copy_code,
+        parse_message_destination, resolve_media_for_download, validate_buttons,
+        validate_contact_name, validate_copy_code,
     };
     use crate::{
         error::AppError,
+        history::{Account, MessageHistory, NewMessage},
+        inbound_media::StoredMedia,
         media,
         whatsapp::service::{DeliveryStatus, normalize_phone},
     };
+    use chrono::{TimeZone, Utc};
 
     #[test]
     fn image_request_carries_url_caption_and_optional_reply() {
@@ -816,5 +910,129 @@ mod tests {
         };
         assert!(media::validate_media_url("https://ha.example.com/a.jpg", &settings).is_ok());
         assert!(media::validate_media_url("http://ha.example.com/a.jpg", &settings).is_err());
+    }
+
+    fn now() -> chrono::DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 11, 28, 12, 0, 0).unwrap()
+    }
+
+    fn inbound_document(id: &str) -> NewMessage {
+        NewMessage {
+            account: Account::Primary,
+            message_id: id.to_owned(),
+            chat_id: "120363021033254949@g.us".to_owned(),
+            phone: Some("555199999999".to_owned()),
+            is_group: true,
+            from_me: false,
+            sender_name: Some("Ana".to_owned()),
+            chat_name: Some("Ops".to_owned()),
+            kind: "document",
+            text: "[documento: contrato.pdf]".to_owned(),
+            at: now(),
+        }
+    }
+
+    fn document_keys(size: u64) -> StoredMedia {
+        StoredMedia {
+            media_type: "document".to_owned(),
+            filename: Some("contrato.pdf".to_owned()),
+            mimetype: Some("application/pdf".to_owned()),
+            size: Some(size),
+            direct_path: Some("/v/t62/contrato".to_owned()),
+            media_key: Some(vec![1; 32]),
+            file_sha256: Some(vec![2; 32]),
+            file_enc_sha256: Some(vec![3; 32]),
+            file_length: Some(size),
+        }
+    }
+
+    #[tokio::test]
+    async fn download_lookup_reports_missing_message_and_missing_media() {
+        let history = MessageHistory::in_memory();
+        assert!(matches!(
+            resolve_media_for_download(&history, "MISSING", None, None, now()).await,
+            Err(AppError::MessageNotFound)
+        ));
+
+        history
+            .record(inbound_document("3EB0DOC"), now())
+            .await
+            .unwrap();
+        assert!(matches!(
+            resolve_media_for_download(&history, "3EB0DOC", None, None, now()).await,
+            Err(AppError::MessageHasNoMedia)
+        ));
+
+        history
+            .record_media(
+                Account::Primary,
+                "3EB0DOC",
+                "120363021033254949@g.us",
+                document_keys(1024),
+                now(),
+                now(),
+            )
+            .await
+            .unwrap();
+        let media = resolve_media_for_download(
+            &history,
+            "3EB0DOC",
+            Some("120363021033254949@g.us"),
+            Some("primary"),
+            now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(media.filename.as_deref(), Some("contrato.pdf"));
+
+        assert!(matches!(
+            resolve_media_for_download(&history, "3EB0DOC", Some("555199999999"), None, now())
+                .await,
+            Err(AppError::MessageNotFound)
+        ));
+        assert!(matches!(
+            resolve_media_for_download(&history, "3EB0DOC", None, Some("personal"), now()).await,
+            Err(AppError::MediaPrimaryOnly)
+        ));
+    }
+
+    #[tokio::test]
+    async fn download_lookup_rejects_declared_size_over_twenty_mb() {
+        let history = MessageHistory::in_memory();
+        history
+            .record(inbound_document("3EB0BIG"), now())
+            .await
+            .unwrap();
+        history
+            .record_media(
+                Account::Primary,
+                "3EB0BIG",
+                "120363021033254949@g.us",
+                document_keys(crate::inbound_media::INBOUND_MEDIA_MAX_BYTES as u64 + 1),
+                now(),
+                now(),
+            )
+            .await
+            .unwrap();
+        let media = resolve_media_for_download(&history, "3EB0BIG", None, None, now())
+            .await
+            .unwrap();
+        assert!(matches!(
+            crate::inbound_media::ensure_within_limit(media.size.unwrap()),
+            Err(AppError::MediaTooLarge)
+        ));
+    }
+
+    #[test]
+    fn download_errors_keep_stable_http_codes() {
+        use axum::response::IntoResponse;
+        let no_media = AppError::MessageHasNoMedia.into_response();
+        assert_eq!(no_media.status(), StatusCode::BAD_REQUEST);
+        let too_large = AppError::MediaTooLarge.into_response();
+        assert_eq!(too_large.status(), StatusCode::BAD_REQUEST);
+        let missing = AppError::MessageNotFound.into_response();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let failed = AppError::MediaDownloadFailed.into_response();
+        assert_eq!(failed.status(), StatusCode::BAD_GATEWAY);
     }
 }

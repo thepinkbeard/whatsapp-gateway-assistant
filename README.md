@@ -139,6 +139,34 @@ Na primeira inicialização, consulte `GET /whatsapp/qr` com `X-API-Key` para ob
   `read` ou `failed`. Id desconhecido ou expirado responde
   `404 MESSAGE_NOT_FOUND`.
 
+  `GET /message/{id}/media?chat=&account=` — protegido; baixa e descriptografa
+  a mídia **recebida** na sessão da Preto no Branco (grupo `@g.us` ou conversa
+  direta). O conteúdo não fica em disco: o gateway guarda só as chaves da
+  mensagem, na mesma janela de 24 horas do histórico, e busca o arquivo no
+  WhatsApp na hora do pedido. `chat` é opcional (telefone ou `@g.us`) e
+  confere o chat. `account`, se vier, precisa ser `primary`. A resposta é JSON:
+
+  ```json
+  {
+    "message_id": "3EB0DOC",
+    "data_base64": "JVBERi0xLjQK...",
+    "filename": "contrato.pdf",
+    "mimetype": "application/pdf",
+    "size": 2048,
+    "media_type": "document"
+  }
+  ```
+
+  O arquivo decodificado tem no máximo 20 MB (`data_base64` de 20 MB fica
+  perto de 27 MB; o JSON cabe em 30 MB). Não há limite menor no gateway.
+  Erros: `404 MESSAGE_NOT_FOUND` se o id não está no histórico da primary ou
+  o `chat` não bate; `400 MESSAGE_HAS_NO_MEDIA` se a mensagem não tem anexo
+  baixável; `400 MEDIA_TOO_LARGE` acima de 20 MB; `400 MEDIA_PRIMARY_ONLY` se
+  `account=personal`; `502 MEDIA_DOWNLOAD_FAILED` se o download ou a
+  descriptografia falhar; `503 WHATSAPP_NOT_CONNECTED` se a sessão primary
+  estiver fora. Mensagens recebidas antes deste recurso, ou já fora das 24
+  horas, não têm chave guardada.
+
   `POST /contacts` — protegido; grava o nome na agenda da sessão e nos
   aparelhos ligados, para o chat deixar de aparecer como contato desconhecido:
 
@@ -199,7 +227,12 @@ faz `POST` no endpoint cadastrado com `Authorization: Bearer <token>`:
   "sender_name": "Ana",
   "text": "olá",
   "timestamp": "2026-09-02T11:00:00+00:00",
-  "from_me": false
+  "from_me": false,
+  "has_media": false,
+  "media_type": null,
+  "filename": null,
+  "mimetype": null,
+  "size": null
 }
 ```
 
@@ -229,9 +262,20 @@ observers. O descarte fica no log. Os observers por grupo continuam independente
   "timestamp": "2026-09-02T11:00:00+00:00",
   "mentioned_me": false,
   "mentioned_jids": [],
-  "quote": null
+  "quote": null,
+  "has_media": false,
+  "media_type": null,
+  "filename": null,
+  "mimetype": null,
+  "size": null
 }
 ```
+
+Quando a mensagem traz anexo, `has_media` vem `true` e `media_type` é
+`document`, `image`, `video`, `audio` ou `sticker`. `filename`, `mimetype` e
+`size` vêm quando o WhatsApp os informou (`size` em bytes). Documento sem
+legenda dispara o webhook com o mesmo marcador do histórico, por exemplo
+`[documento: contrato.pdf]`. Os campos novos são aditivos.
 
 `mentioned_me` é `true` quando `mentioned_jids` inclui o telefone ou o LID da
 conta da Preto no Branco. `mentioned_jids` é a lista crua do WhatsApp (pode
@@ -262,7 +306,9 @@ guarda as mensagens das duas sessões em `message_history.db`, ao lado de
 - na sessão pessoal: conversa direta, dos dois lados; e o que `send_personal_message` enviou a um grupo. Mensagens de grupo recebidas na sessão pessoal continuam fora do histórico.
 
 Status, lista de transmissão (`@broadcast`), newsletter, reações e edições não entram. Mídia sem legenda vira um
-marcador como `[áudio]`, `[imagem]` ou `[documento: nome.pdf]`. Notas de voz
+marcador como `[áudio]`, `[imagem]` ou `[documento: nome.pdf]`. Mensagens
+recebidas na primary com anexo guardam as chaves de download (não o arquivo)
+pelo mesmo prazo de 24 horas, para `download_media` e `GET /message/{id}/media`. Notas de voz
 são baixadas e transcritas localmente com whisper.cpp (português); o texto
 guardado e enviado aos webhooks fica `[áudio] <transcrição>`, ou só `[áudio]`
 se o modelo/ffmpeg/whisper estiverem ausentes, a nota for longa demais, ou a
@@ -292,7 +338,12 @@ mensagens de uma conversa, da mais antiga para a mais nova:
       "sender_name": "Carlos",
       "kind": "text",
       "text": "preciso de ajuda",
-      "timestamp": "2026-09-02T11:00:00Z"
+      "timestamp": "2026-09-02T11:00:00Z",
+      "has_media": false,
+      "media_type": null,
+      "filename": null,
+      "mimetype": null,
+      "size": null
     }
   ]
 }
@@ -425,7 +476,12 @@ webhook de plantão.
     "timestamp": "2026-09-02T11:00:00+00:00",
     "mentioned_me": false,
     "mentioned_jids": [],
-    "quote": null
+    "quote": null,
+    "has_media": false,
+    "media_type": null,
+    "filename": null,
+    "mimetype": null,
+    "size": null
   }
 }
 ```
@@ -434,7 +490,7 @@ O assistente pessoal (`send_assistant_message` / `PERSONAL_WEBHOOK_URL`) e
 `escalate_to_oncall` continuam como estão. Se o mesmo telefone estiver armado
 nos dois, o check-in ganha e a resposta não vai ao plantão.
 
-Com `MCP_TOKEN`, as ferramentas existem em `POST /mcp` (`Authorization: Bearer <MCP_TOKEN>`), com os nomes `send_assistant_message`, `send_personal_message`, `list_personal_groups`, `send_image`, `send_document`, `send_contact`, `send_group_message`, `send_checkin_message`, `close_checkin_chat`, `escalate_to_oncall`, `close_assistant_chat`, `list_recent_chats` e `get_recent_messages`. `send_personal_message` envia pela sessão pessoal (`to`, `message`, `reply_to` opcional); `to` aceita telefone com DDI ou JID terminado em `@g.us`. Sem a sessão pessoal habilitada a ferramenta responde que ela não está habilitada; desconectada, que não está conectada. `send_group_message` recebe `chat_id` (`...@g.us`), `message` e `reply_to` opcional. `send_checkin_message` recebe `to`, `message` e `reply_to` opcional. `send_image` usa a mesma allowlist `MEDIA_ALLOWED_HOSTS` que `POST /message/image`; `to` aceita telefone com DDI ou JID terminado em `@g.us`. `send_document` envia PDF ou outro arquivo pela sessão da Preto no Branco (`to`, exatamente um de `data_base64` ou `url`; `filename`, `caption`, `reply_to` e `mimetype` opcionais). `to` aceita telefone com DDI ou JID terminado em `@g.us`. O arquivo decodificado tem no máximo 20 MB. `url` segue a mesma allowlist de `send_image`. `send_contact` envia o mesmo cartão de `POST /message/contact` (`to`, `name`, `phone`). `list_recent_chats` lista conversas das últimas 24 horas (mesmos parâmetros de `GET /messages/chats`) — use `query` com o nome do grupo (ex.: `Preto no Branco`) e passe o `id` retornado em `get_recent_messages`. Na sessão pessoal, grupo só entra nessa lista quando houve envio gravado na janela; para descobrir os grupos em que o WhatsApp pessoal já participa, use `list_personal_groups` (`query` opcional, case e acento indiferentes). Cada item traz `id` (`chat_id` terminado em `@g.us`) e `name`; esse `id` serve em `send_personal_message` e `get_recent_messages`. Sem a sessão pessoal habilitada a ferramenta responde que ela não está habilitada; desconectada, que não está conectada. `get_recent_messages` lê o [histórico das últimas 24 horas](#histórico-das-últimas-24-horas) com os mesmos parâmetros de `GET /messages/recent`. O host precisa estar em `MCP_ALLOWED_HOSTS`. As ferramentas do assistente pessoal continuam exigindo a sessão pessoal. O prompt para o Grok está em [`docs/assistente-pessoal.md`](docs/assistente-pessoal.md).
+Com `MCP_TOKEN`, as ferramentas existem em `POST /mcp` (`Authorization: Bearer <MCP_TOKEN>`), com os nomes `send_assistant_message`, `send_personal_message`, `list_personal_groups`, `send_image`, `send_document`, `send_contact`, `send_group_message`, `send_checkin_message`, `close_checkin_chat`, `escalate_to_oncall`, `close_assistant_chat`, `list_recent_chats` e `get_recent_messages`. `send_personal_message` envia pela sessão pessoal (`to`, `message`, `reply_to` opcional); `to` aceita telefone com DDI ou JID terminado em `@g.us`. Sem a sessão pessoal habilitada a ferramenta responde que ela não está habilitada; desconectada, que não está conectada. `send_group_message` recebe `chat_id` (`...@g.us`), `message` e `reply_to` opcional. `send_checkin_message` recebe `to`, `message` e `reply_to` opcional. `send_image` usa a mesma allowlist `MEDIA_ALLOWED_HOSTS` que `POST /message/image`; `to` aceita telefone com DDI ou JID terminado em `@g.us`. `send_document` envia PDF ou outro arquivo pela sessão da Preto no Branco (`to`, exatamente um de `data_base64` ou `url`; `filename`, `caption`, `reply_to` e `mimetype` opcionais). `to` aceita telefone com DDI ou JID terminado em `@g.us`. O arquivo decodificado tem no máximo 20 MB. `url` segue a mesma allowlist de `send_image`. `send_contact` envia o mesmo cartão de `POST /message/contact` (`to`, `name`, `phone`). `list_recent_chats` lista conversas das últimas 24 horas (mesmos parâmetros de `GET /messages/chats`) — use `query` com o nome do grupo (ex.: `Preto no Branco`) e passe o `id` retornado em `get_recent_messages`. Na sessão pessoal, grupo só entra nessa lista quando houve envio gravado na janela; para descobrir os grupos em que o WhatsApp pessoal já participa, use `list_personal_groups` (`query` opcional, case e acento indiferentes). Cada item traz `id` (`chat_id` terminado em `@g.us`) e `name`; esse `id` serve em `send_personal_message` e `get_recent_messages`. Sem a sessão pessoal habilitada a ferramenta responde que ela não está habilitada; desconectada, que não está conectada. `get_recent_messages` lê o [histórico das últimas 24 horas](#histórico-das-últimas-24-horas) com os mesmos parâmetros de `GET /messages/recent`. Cada mensagem traz `has_media`, `media_type`, `filename`, `mimetype` e `size`. `download_media` baixa o anexo recebido na primary (`message_id`; `chat` e `account` opcionais) e devolve `data_base64`, `filename`, `mimetype`, `size` e `media_type`, no mesmo limite de 20 MB e na mesma janela de 24 horas de `GET /message/{id}/media`. O host precisa estar em `MCP_ALLOWED_HOSTS`. As ferramentas do assistente pessoal continuam exigindo a sessão pessoal. O prompt para o Grok está em [`docs/assistente-pessoal.md`](docs/assistente-pessoal.md).
 
 Exemplos prontos para a CLI do HTTPie estão em [`httpie/`](httpie/README.md).
 

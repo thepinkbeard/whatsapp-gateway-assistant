@@ -4,6 +4,7 @@ mod checkin;
 mod config;
 mod error;
 mod history;
+mod inbound_media;
 mod mcp;
 mod media;
 mod observer;
@@ -225,6 +226,7 @@ fn protected_router(personal_enabled: bool, api_key: Arc<str>) -> Router<AppStat
             post(api::messages::send_contact_message),
         )
         .route("/message/{id}/status", get(api::messages::message_status))
+        .route("/message/{id}/media", get(api::messages::message_media))
         .route("/contacts", post(api::messages::save_contact))
         .route("/whatsapp/status", get(api::whatsapp::status))
         .route("/whatsapp/qr", get(api::whatsapp::qr_code))
