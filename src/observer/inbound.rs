@@ -10,7 +10,8 @@ use crate::{
     assistant::{AssistantGate, HistoryMessage, spawn_webhook, to_chrono},
     checkin::{self, CheckinGate},
     config::InboundWebhook,
-    history::{Account, MessageHistory, quoted_sender_phone},
+    history::{Account, MessageHistory, discard_if_non_conversational, quoted_sender_phone},
+    inbound_media::{MediaMeta, extract_meta},
     whatsapp::service::normalize_phone,
 };
 
@@ -35,7 +36,10 @@ pub struct InboundMessagePayload {
     pub timestamp: String,
     pub mentioned_me: bool,
     pub mentioned_jids: Vec<String>,
+    pub replied_to_me: bool,
     pub quote: Option<QuotedMessagePayload>,
+    #[serde(flatten)]
+    pub media: MediaMeta,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -90,8 +94,14 @@ pub fn build_inbound_payload_with_context(
         timestamp,
         mentioned_me,
         mentioned_jids,
+        replied_to_me: false,
         quote,
+        media: MediaMeta::none(),
     }
+}
+
+pub fn apply_media(payload: &mut InboundMessagePayload, media: MediaMeta) {
+    payload.media = media;
 }
 
 pub fn message_text(message: &WaMessage) -> Option<String> {
@@ -302,6 +312,9 @@ pub async fn dispatch_inbound(
     history: &MessageHistory,
     text: Option<String>,
 ) {
+    if discard_if_non_conversational(Account::Primary, ctx) {
+        return;
+    }
     if webhook.is_none() && assistant.is_none() && checkin.is_none() {
         log_inbound_discard(ctx, "unconfigured", None);
         return;
@@ -324,7 +337,8 @@ pub async fn dispatch_inbound(
     let mentioned_jids = mentioned_jids(&ctx.message);
     let mentioned_me = mentioned_account(ctx, &mentioned_jids).await;
     let quote = quoted_context(ctx, history).await;
-    let payload = build_inbound_payload_with_context(
+    let replied_to_me = replied_account(ctx, history, quote.as_ref()).await;
+    let mut payload = build_inbound_payload_with_context(
         ctx.info.id.clone(),
         ctx.info.source.is_group,
         ctx.info.source.chat.to_string(),
@@ -337,6 +351,8 @@ pub async fn dispatch_inbound(
         mentioned_jids,
         quote,
     );
+    payload.replied_to_me = replied_to_me;
+    apply_media(&mut payload, extract_meta(&ctx.message));
     if !payload.is_group
         && let Some(phone) = payload.sender_phone.clone()
     {
@@ -568,6 +584,69 @@ fn same_account_jid(left: &Jid, right: &Jid) -> bool {
         && ((left.is_pn() && right.is_pn()) || (left.is_lid() && right.is_lid()))
 }
 
+fn phones_match(left: &str, right: &str) -> bool {
+    match (normalize_phone(left), normalize_phone(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left.trim() == right.trim() && !left.trim().is_empty(),
+    }
+}
+
+fn phone_matches_own_pn(phone: &str, own_pn: Option<&Jid>) -> bool {
+    own_pn.is_some_and(|own| phones_match(phone, own.user.as_str()))
+}
+
+/// Match a quoted sender against this session's phone-number JID, LID, or phone.
+///
+/// PN comparison also accepts the Brazilian ninth-digit pair, because
+/// `normalize_phone` stores `555126361529` while WhatsApp may register
+/// `5551926361529`.
+pub fn quote_sender_matches_account(
+    sender_id: Option<&str>,
+    sender_phone: Option<&str>,
+    own_pn: Option<&Jid>,
+    own_lid: Option<&Jid>,
+) -> bool {
+    if let Some(sender_id) = sender_id.map(str::trim).filter(|value| !value.is_empty()) {
+        if jid_matches_account(sender_id, own_pn, own_lid) {
+            return true;
+        }
+        if let Ok(parsed) = sender_id.parse::<Jid>()
+            && parsed.is_pn()
+            && phone_matches_own_pn(parsed.user.as_str(), own_pn)
+        {
+            return true;
+        }
+    }
+    sender_phone
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .is_some_and(|phone| phone_matches_own_pn(phone, own_pn))
+}
+
+/// Group reply to a message this primary session sent. Own echoes never match.
+pub fn group_replied_to_me(
+    from_me: bool,
+    is_group: bool,
+    quote: Option<&QuotedMessagePayload>,
+    quoted_from_me: bool,
+    own_pn: Option<&Jid>,
+    own_lid: Option<&Jid>,
+) -> bool {
+    if from_me || !is_group {
+        return false;
+    }
+    let Some(quote) = quote else {
+        return false;
+    };
+    quoted_from_me
+        || quote_sender_matches_account(
+            quote.sender_id.as_deref(),
+            quote.sender_phone.as_deref(),
+            own_pn,
+            own_lid,
+        )
+}
+
 async fn mentioned_account(ctx: &MessageContext, mentioned: &[String]) -> bool {
     let own_pn = ctx.client.pn();
     let own_lid = ctx.client.lid();
@@ -586,6 +665,50 @@ async fn mentioned_account(ctx: &MessageContext, mentioned: &[String]) -> bool {
         {
             return true;
         }
+    }
+    false
+}
+
+async fn replied_account(
+    ctx: &MessageContext,
+    history: &MessageHistory,
+    quote: Option<&QuotedMessagePayload>,
+) -> bool {
+    let own_pn = ctx.client.pn();
+    let own_lid = ctx.client.lid();
+    let quoted_from_me = match quote {
+        Some(quote) => history
+            .message_by_id(Account::Primary, &quote.message_id, Utc::now())
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|message| message.from_me),
+        None => false,
+    };
+    if group_replied_to_me(
+        ctx.info.source.is_from_me,
+        ctx.info.source.is_group,
+        quote,
+        quoted_from_me,
+        own_pn.as_ref(),
+        own_lid.as_ref(),
+    ) {
+        return true;
+    }
+    if ctx.info.source.is_from_me || !ctx.info.source.is_group {
+        return false;
+    }
+    let Some(sender_id) = quote.and_then(|quote| quote.sender_id.as_deref()) else {
+        return false;
+    };
+    let Ok(parsed) = sender_id.parse::<Jid>() else {
+        return false;
+    };
+    if parsed.is_lid()
+        && let Ok(Some(entry)) = ctx.client.get_lid_pn_entry(&parsed).await
+        && phone_matches_own_pn(&entry.phone_number, own_pn.as_ref())
+    {
+        return true;
     }
     false
 }
@@ -716,9 +839,10 @@ mod tests {
     use whatsapp_rust::prelude::{MessageExt, MessageField};
 
     use super::{
-        InboundRoute, QuotedMessagePayload, build_inbound_payload, button_reply_text,
-        inbound_route, jid_matches_account, mentioned_jids, message_shape, message_text,
-        quoted_stanza_id, should_divert, synthetic_oncall_message, unwrap_inbound_message,
+        InboundRoute, QuotedMessagePayload, apply_media, build_inbound_payload, button_reply_text,
+        group_replied_to_me, inbound_route, jid_matches_account, mentioned_jids, message_shape,
+        message_text, quote_sender_matches_account, quoted_stanza_id, should_divert,
+        synthetic_oncall_message, unwrap_inbound_message,
     };
     use crate::whatsapp::client::Jid;
 
@@ -965,7 +1089,9 @@ mod tests {
         assert_eq!(json["text"], "preciso falar");
         assert_eq!(json["mentioned_me"], false);
         assert_eq!(json["mentioned_jids"], serde_json::json!([]));
+        assert_eq!(json["replied_to_me"], false);
         assert_eq!(json["quote"], serde_json::Value::Null);
+        assert_eq!(json["has_media"], false);
         assert!(
             json["message_id"]
                 .as_str()
@@ -1001,7 +1127,13 @@ mod tests {
                 "timestamp": "2026-09-02T11:00:00+00:00",
                 "mentioned_me": false,
                 "mentioned_jids": [],
-                "quote": null
+                "replied_to_me": false,
+                "quote": null,
+                "has_media": false,
+                "media_type": null,
+                "filename": null,
+                "mimetype": null,
+                "size": null
             })
         );
     }
@@ -1034,6 +1166,40 @@ mod tests {
         );
         assert_eq!(json["quote"]["message_id"], "3EB0QUOTE");
         assert_eq!(json["quote"]["text"], "alguém viu o alerta?");
+        assert_eq!(json["replied_to_me"], false);
+        assert_eq!(json["has_media"], false);
+    }
+
+    #[test]
+    fn serializes_document_attachment_fields_on_inbound_payload() {
+        let mut payload = build_inbound_payload(
+            "3EB0DOC".to_owned(),
+            true,
+            "120363021033254949@g.us".to_owned(),
+            "140535792717872:80@lid".to_owned(),
+            Some("5551999999999".to_owned()),
+            "Ana".to_owned(),
+            "[documento: contrato.pdf]".to_owned(),
+            "2026-09-02T11:00:00+00:00".to_owned(),
+        );
+        apply_media(
+            &mut payload,
+            crate::inbound_media::MediaMeta {
+                has_media: true,
+                media_type: Some("document".to_owned()),
+                filename: Some("contrato.pdf".to_owned()),
+                mimetype: Some("application/pdf".to_owned()),
+                size: Some(2048),
+            },
+        );
+        let json = serde_json::to_value(&payload).expect("json");
+        assert_eq!(json["has_media"], true);
+        assert_eq!(json["media_type"], "document");
+        assert_eq!(json["filename"], "contrato.pdf");
+        assert_eq!(json["mimetype"], "application/pdf");
+        assert_eq!(json["size"], 2048);
+        assert_eq!(json["event"], "inbound_message");
+        assert_eq!(json["text"], "[documento: contrato.pdf]");
     }
 
     #[test]
@@ -1070,6 +1236,149 @@ mod tests {
         ));
         let lid = Jid::lid("140535792717872");
         assert!(jid_matches_account("140535792717872@lid", None, Some(&lid)));
+    }
+
+    fn quote_from(sender_id: Option<&str>, sender_phone: Option<&str>) -> QuotedMessagePayload {
+        QuotedMessagePayload {
+            message_id: "3EB0QUOTE".to_owned(),
+            sender_id: sender_id.map(ToOwned::to_owned),
+            sender_phone: sender_phone.map(ToOwned::to_owned),
+            text: Some("alerta".to_owned()),
+        }
+    }
+
+    #[test]
+    fn group_reply_matches_the_bot_by_phone_jid() {
+        let own_pn = Jid::pn("555126361529");
+        let quote = quote_from(Some("555126361529@s.whatsapp.net"), None);
+        assert!(quote_sender_matches_account(
+            quote.sender_id.as_deref(),
+            quote.sender_phone.as_deref(),
+            Some(&own_pn),
+            None
+        ));
+        assert!(group_replied_to_me(
+            false,
+            true,
+            Some(&quote),
+            false,
+            Some(&own_pn),
+            None
+        ));
+    }
+
+    #[test]
+    fn group_reply_matches_the_bot_by_phone() {
+        let own_pn = Jid::pn("5551926361529");
+        let quote = quote_from(None, Some("555126361529"));
+        assert!(group_replied_to_me(
+            false,
+            true,
+            Some(&quote),
+            false,
+            Some(&own_pn),
+            None
+        ));
+    }
+
+    #[test]
+    fn group_reply_matches_the_bot_by_lid() {
+        let own_lid = Jid::lid("256706739212426");
+        let quote = quote_from(Some("256706739212426@lid"), Some("555126361529"));
+        assert!(group_replied_to_me(
+            false,
+            true,
+            Some(&quote),
+            false,
+            None,
+            Some(&own_lid)
+        ));
+        let device_quote = quote_from(Some("256706739212426:12@lid"), None);
+        assert!(group_replied_to_me(
+            false,
+            true,
+            Some(&device_quote),
+            false,
+            None,
+            Some(&own_lid)
+        ));
+    }
+
+    #[test]
+    fn group_reply_to_someone_else_does_not_match() {
+        let own_pn = Jid::pn("555126361529");
+        let own_lid = Jid::lid("256706739212426");
+        let quote = quote_from(Some("140535792717872@lid"), Some("5551999999999"));
+        assert!(!group_replied_to_me(
+            false,
+            true,
+            Some(&quote),
+            false,
+            Some(&own_pn),
+            Some(&own_lid)
+        ));
+    }
+
+    #[test]
+    fn own_group_reply_never_sets_replied_to_me() {
+        let own_pn = Jid::pn("555126361529");
+        let own_lid = Jid::lid("256706739212426");
+        let quote = quote_from(Some("256706739212426@lid"), Some("555126361529"));
+        assert!(!group_replied_to_me(
+            true,
+            true,
+            Some(&quote),
+            true,
+            Some(&own_pn),
+            Some(&own_lid)
+        ));
+    }
+
+    #[test]
+    fn mention_and_reply_together_keep_mentioned_me() {
+        let own_pn = Jid::pn("555126361529");
+        let quote = quote_from(Some("555126361529@s.whatsapp.net"), Some("555126361529"));
+        let mut payload = super::build_inbound_payload_with_context(
+            "3EB0TEST".to_owned(),
+            true,
+            "120363021033254949@g.us".to_owned(),
+            "140535792717872:80@lid".to_owned(),
+            Some("5551999999999".to_owned()),
+            "Ana".to_owned(),
+            "@PnB ciente".to_owned(),
+            "2026-09-02T11:00:00+00:00".to_owned(),
+            true,
+            vec!["555126361529@s.whatsapp.net".to_owned()],
+            Some(quote.clone()),
+        );
+        payload.replied_to_me =
+            group_replied_to_me(false, true, Some(&quote), false, Some(&own_pn), None);
+        let json = serde_json::to_value(&payload).expect("json");
+        assert_eq!(json["event"], "inbound_message");
+        assert_eq!(json["mentioned_me"], true);
+        assert_eq!(json["replied_to_me"], true);
+        assert_eq!(json["quote"]["sender_id"], "555126361529@s.whatsapp.net");
+    }
+
+    #[test]
+    fn history_from_me_marks_a_group_reply_when_the_quote_sender_is_missing() {
+        let quote = quote_from(None, None);
+        assert!(group_replied_to_me(
+            false,
+            true,
+            Some(&quote),
+            true,
+            None,
+            None
+        ));
+        assert!(!group_replied_to_me(
+            false,
+            true,
+            Some(&quote),
+            false,
+            None,
+            None
+        ));
     }
 
     #[test]

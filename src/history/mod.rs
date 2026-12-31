@@ -16,6 +16,7 @@ use whatsapp_rust::wacore_binary::JidExt;
 
 use crate::{
     error::AppError,
+    inbound_media::{MediaMeta, StoredMedia, extract_media},
     observer::{
         message_text, phone_from_jids, quoted_stanza_id, resolve_sender_phone,
         unwrap_inbound_message,
@@ -34,12 +35,12 @@ const PRUNE_EVERY: StdDuration = StdDuration::from_secs(10 * 60);
 pub enum Account {
     /// The Preto no Branco session, which sends and receives.
     Primary,
-    /// The read-only personal session.
+    /// The personal WhatsApp session of the account owner.
     Personal,
 }
 
 impl Account {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Primary => "primary",
             Self::Personal => "personal",
@@ -99,6 +100,21 @@ pub struct StoredMessage {
     pub kind: String,
     pub text: String,
     pub timestamp: DateTime<Utc>,
+    pub has_media: bool,
+    pub media_type: Option<String>,
+    pub filename: Option<String>,
+    pub mimetype: Option<String>,
+    pub size: Option<u64>,
+}
+
+impl StoredMessage {
+    fn apply_media(&mut self, meta: MediaMeta) {
+        self.has_media = meta.has_media;
+        self.media_type = meta.media_type;
+        self.filename = meta.filename;
+        self.mimetype = meta.mimetype;
+        self.size = meta.size;
+    }
 }
 
 /// One conversation that had traffic inside the retention window.
@@ -214,7 +230,24 @@ impl MessageHistory {
                      last_at_ms INTEGER NOT NULL,
                      PRIMARY KEY (account, chat_id)
                  );
-                 CREATE INDEX IF NOT EXISTS chats_by_time ON chats (last_at_ms);",
+                 CREATE INDEX IF NOT EXISTS chats_by_time ON chats (last_at_ms);
+                 CREATE TABLE IF NOT EXISTS media (
+                     account TEXT NOT NULL,
+                     message_id TEXT NOT NULL,
+                     chat_id TEXT NOT NULL,
+                     media_type TEXT NOT NULL,
+                     filename TEXT,
+                     mimetype TEXT,
+                     size INTEGER,
+                     direct_path TEXT,
+                     media_key BLOB,
+                     file_sha256 BLOB,
+                     file_enc_sha256 BLOB,
+                     file_length INTEGER,
+                     at_ms INTEGER NOT NULL,
+                     PRIMARY KEY (account, message_id)
+                 );
+                 CREATE INDEX IF NOT EXISTS media_by_time ON media (at_ms);",
             )
             .map_err(storage_error)?;
         Ok(Self {
@@ -291,31 +324,78 @@ impl MessageHistory {
         let message_id = message_id.to_owned();
         let cutoff = (now - RETENTION).timestamp_millis();
         self.blocking(move |connection| {
-            connection
+            let row = connection
                 .query_row(
                     "SELECT account, message_id, chat_id, phone, is_group, from_me,
                             sender_name, kind, text, at_ms
                      FROM messages
                      WHERE account = ?1 AND message_id = ?2 AND at_ms >= ?3",
                     params![account.as_str(), message_id, cutoff],
-                    |row| {
-                        let account: String = row.get(0)?;
-                        let at_ms: i64 = row.get(9)?;
-                        Ok(StoredMessage {
-                            account: Account::parse(&account).unwrap_or(Account::Primary),
-                            message_id: row.get(1)?,
-                            chat_id: row.get(2)?,
-                            phone: row.get(3)?,
-                            is_group: row.get(4)?,
-                            from_me: row.get(5)?,
-                            sender_name: row.get(6)?,
-                            kind: row.get(7)?,
-                            text: row.get(8)?,
-                            timestamp: Utc.timestamp_millis_opt(at_ms).single().unwrap_or_default(),
-                        })
-                    },
+                    stored_message_from_row,
                 )
-                .optional()
+                .optional()?;
+            let Some(mut message) = row else {
+                return Ok(None);
+            };
+            attach_media_row(connection, &mut message)?;
+            Ok(Some(message))
+        })
+        .await
+    }
+
+    /// CDN keys for a stored inbound attachment, if the row is still in the
+    /// 24-hour window. Bytes themselves are not kept.
+    pub async fn media_by_id(
+        &self,
+        account: Account,
+        message_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<StoredMedia>, AppError> {
+        let message_id = message_id.to_owned();
+        let cutoff = (now - RETENTION).timestamp_millis();
+        self.blocking(move |connection| load_media(connection, account, &message_id, cutoff))
+            .await
+    }
+
+    /// Keeps download keys for a received attachment. Older-than-window rows
+    /// are ignored, same as [`Self::record`].
+    pub async fn record_media(
+        &self,
+        account: Account,
+        message_id: &str,
+        chat_id: &str,
+        media: StoredMedia,
+        at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        if message_id.trim().is_empty() || at < now - RETENTION {
+            return Ok(());
+        }
+        let message_id = message_id.to_owned();
+        let chat_id = chat_id.to_owned();
+        self.blocking(move |connection| {
+            connection.execute(
+                "INSERT OR IGNORE INTO media
+                     (account, message_id, chat_id, media_type, filename, mimetype, size,
+                      direct_path, media_key, file_sha256, file_enc_sha256, file_length, at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    account.as_str(),
+                    message_id,
+                    chat_id,
+                    media.media_type,
+                    media.filename,
+                    media.mimetype,
+                    media.size.map(|value| value as i64),
+                    media.direct_path,
+                    media.media_key,
+                    media.file_sha256,
+                    media.file_enc_sha256,
+                    media.file_length.map(|value| value as i64),
+                    at.timestamp_millis(),
+                ],
+            )?;
+            Ok(())
         })
         .await
     }
@@ -557,24 +637,15 @@ impl MessageHistory {
                  LIMIT ?4"
             );
             let mut statement = connection.prepare_cached(&sql)?;
-            let rows = statement.query_map(params![key, cutoff, account, limit], |row| {
-                let account: String = row.get(0)?;
-                let at_ms: i64 = row.get(9)?;
-                Ok(StoredMessage {
-                    account: Account::parse(&account).unwrap_or(Account::Primary),
-                    message_id: row.get(1)?,
-                    chat_id: row.get(2)?,
-                    phone: row.get(3)?,
-                    is_group: row.get(4)?,
-                    from_me: row.get(5)?,
-                    sender_name: row.get(6)?,
-                    kind: row.get(7)?,
-                    text: row.get(8)?,
-                    timestamp: Utc.timestamp_millis_opt(at_ms).single().unwrap_or_default(),
-                })
-            })?;
+            let rows = statement.query_map(
+                params![key, cutoff, account, limit],
+                stored_message_from_row,
+            )?;
             let mut messages = rows.collect::<Result<Vec<_>, _>>()?;
             messages.reverse();
+            for message in &mut messages {
+                attach_media_row(connection, message)?;
+            }
             Ok(messages)
         })
         .await
@@ -588,7 +659,9 @@ impl MessageHistory {
                 connection.execute("DELETE FROM messages WHERE at_ms < ?1", params![cutoff])?;
             let chats =
                 connection.execute("DELETE FROM chats WHERE last_at_ms < ?1", params![cutoff])?;
-            Ok(messages + chats)
+            let media =
+                connection.execute("DELETE FROM media WHERE at_ms < ?1", params![cutoff])?;
+            Ok(messages + chats + media)
         })
         .await
     }
@@ -671,6 +744,15 @@ fn upsert_chat(connection: &Connection, message: &NewMessage) -> rusqlite::Resul
         ],
     )?;
     Ok(())
+}
+
+/// Case- and accent-insensitive substring on a chat or group name. An empty
+/// query matches every name.
+pub(crate) fn name_matches_query(name: &str, query: Option<&str>) -> bool {
+    let Some(query) = query.map(str::trim).filter(|value| !value.is_empty()) else {
+        return true;
+    };
+    fold_key(name).contains(&fold_key(query))
 }
 
 /// Lowercase Latin letters with common Portuguese diacritics folded away, so
@@ -826,10 +908,38 @@ pub fn describe(message: &wa::Message) -> Option<(&'static str, String)> {
 
 /// Status, newsletters and broadcast lists are not conversations.
 pub fn is_conversation(chat: &Jid) -> bool {
+    if chat_id_is_broadcast_or_newsletter(chat) {
+        return false;
+    }
     !chat.is_newsletter()
         && !chat.is_broadcast_list()
         && !chat.is_status_broadcast()
         && !chat.is_psa()
+}
+
+/// Catch-all for `status@broadcast`, any `@broadcast` list, and `@newsletter`.
+/// The typed JID checks above stay in place; this covers a chat id whose
+/// server is broadcast or newsletter even if a helper misses the variant.
+fn chat_id_is_broadcast_or_newsletter(chat: &Jid) -> bool {
+    let id = chat.to_string();
+    id.ends_with("@broadcast") || id.ends_with("@newsletter")
+}
+
+/// Drops status, broadcast lists and newsletters before history or webhooks.
+/// Returns `true` when the event was discarded.
+pub fn discard_if_non_conversational(account: Account, ctx: &MessageContext) -> bool {
+    if is_conversation(&ctx.info.source.chat) {
+        return false;
+    }
+    info!(
+        account = account.as_str(),
+        message_id = %ctx.info.id,
+        chat_id = %ctx.info.source.chat,
+        sender_id = %ctx.info.source.sender,
+        reason = "non_conversational",
+        "Inbound event discarded"
+    );
+    true
 }
 
 /// Phone of the DM peer from chat/recipient JIDs alone (no LID cache).
@@ -934,7 +1044,88 @@ pub async fn record_seen(
     };
     if let Err(error) = history.record(message, Utc::now()).await {
         warn!(error = %error, "Message was not stored in history");
+        return;
     }
+    if source.is_from_me {
+        return;
+    }
+    let Some(media) = extract_media(&ctx.message) else {
+        return;
+    };
+    if let Err(error) = history
+        .record_media(
+            account,
+            &ctx.info.id,
+            &source.chat.to_string(),
+            media,
+            ctx.info.timestamp,
+            Utc::now(),
+        )
+        .await
+    {
+        warn!(error = %error, "Inbound media keys were not stored");
+    }
+}
+
+fn stored_message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> {
+    let account: String = row.get(0)?;
+    let at_ms: i64 = row.get(9)?;
+    Ok(StoredMessage {
+        account: Account::parse(&account).unwrap_or(Account::Primary),
+        message_id: row.get(1)?,
+        chat_id: row.get(2)?,
+        phone: row.get(3)?,
+        is_group: row.get(4)?,
+        from_me: row.get(5)?,
+        sender_name: row.get(6)?,
+        kind: row.get(7)?,
+        text: row.get(8)?,
+        timestamp: Utc.timestamp_millis_opt(at_ms).single().unwrap_or_default(),
+        has_media: false,
+        media_type: None,
+        filename: None,
+        mimetype: None,
+        size: None,
+    })
+}
+
+fn attach_media_row(connection: &Connection, message: &mut StoredMessage) -> rusqlite::Result<()> {
+    if let Some(media) = load_media(connection, message.account, &message.message_id, 0)? {
+        message.apply_media(media.meta());
+    }
+    Ok(())
+}
+
+fn load_media(
+    connection: &Connection,
+    account: Account,
+    message_id: &str,
+    cutoff: i64,
+) -> rusqlite::Result<Option<StoredMedia>> {
+    connection
+        .query_row(
+            "SELECT media_type, filename, mimetype, size, direct_path, media_key,
+                    file_sha256, file_enc_sha256, file_length
+             FROM media
+             WHERE account = ?1 AND message_id = ?2 AND at_ms >= ?3",
+            params![account.as_str(), message_id, cutoff],
+            |row| {
+                let size: Option<i64> = row.get(3)?;
+                let file_length: Option<i64> = row.get(8)?;
+                Ok(StoredMedia {
+                    media_type: row.get(0)?,
+                    filename: row.get(1)?,
+                    mimetype: row.get(2)?,
+                    size: size.map(|value| value as u64),
+                    direct_path: row.get(4)?,
+                    media_key: row.get(5)?,
+                    file_sha256: row.get(6)?,
+                    file_enc_sha256: row.get(7)?,
+                    file_length: file_length.map(|value| value as u64),
+                })
+            },
+        )
+        .optional()
 }
 
 /// Contact push name for direct chats; group subject from WhatsApp when the
@@ -1744,6 +1935,7 @@ mod tests {
             .expect("group row");
         assert_eq!(stored.chat_id, "120363021033254949@g.us");
         assert!(stored.is_group);
+        assert!(!stored.has_media);
         assert_eq!(
             history
                 .phone_of_sent_direct_message(Account::Primary, "3EB0MISSING")
@@ -1773,10 +1965,104 @@ mod tests {
         assert_eq!(peer_phone_from_outbound_jids(&lid, Some(&lid), None), None);
     }
 
+    #[tokio::test]
+    async fn recent_messages_include_stored_document_metadata() {
+        let history = MessageHistory::in_memory();
+        let mut document = group_message("3EB0DOC", "120363021033254949@g.us", Some("Ops"), now());
+        document.kind = "document";
+        document.text = "[documento: contrato.pdf]".to_owned();
+        history.record(document, now()).await.unwrap();
+        history
+            .record_media(
+                Account::Primary,
+                "3EB0DOC",
+                "120363021033254949@g.us",
+                StoredMedia {
+                    media_type: "document".to_owned(),
+                    filename: Some("contrato.pdf".to_owned()),
+                    mimetype: Some("application/pdf".to_owned()),
+                    size: Some(2048),
+                    direct_path: Some("/v/t62/contrato".to_owned()),
+                    media_key: Some(vec![1; 32]),
+                    file_sha256: Some(vec![2; 32]),
+                    file_enc_sha256: Some(vec![3; 32]),
+                    file_length: Some(2048),
+                },
+                now(),
+                now(),
+            )
+            .await
+            .unwrap();
+
+        let messages = history
+            .recent(
+                ChatFilter::ChatId("120363021033254949@g.us".into()),
+                Some(Account::Primary),
+                10,
+                now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].has_media);
+        assert_eq!(messages[0].media_type.as_deref(), Some("document"));
+        assert_eq!(messages[0].filename.as_deref(), Some("contrato.pdf"));
+        assert_eq!(messages[0].mimetype.as_deref(), Some("application/pdf"));
+        assert_eq!(messages[0].size, Some(2048));
+
+        let json = serde_json::to_value(&messages[0]).unwrap();
+        assert_eq!(json["has_media"], true);
+        assert_eq!(json["media_type"], "document");
+        assert_eq!(json["filename"], "contrato.pdf");
+        assert_eq!(json["kind"], "document");
+        assert_eq!(json["text"], "[documento: contrato.pdf]");
+    }
+
     #[test]
     fn fold_key_is_case_and_accent_insensitive() {
         assert!(fold_key("Preto no Branco").contains(&fold_key("branco")));
         assert!(fold_key("São Paulo").contains(&fold_key("sao")));
         assert!(!fold_key("Equipe Fiscal").contains(&fold_key("vendas")));
+    }
+
+    #[test]
+    fn name_matches_query_is_case_and_accent_insensitive() {
+        assert!(super::name_matches_query("Grande Família", None));
+        assert!(super::name_matches_query("Grande Família", Some("")));
+        assert!(super::name_matches_query("Grande Família", Some("FAMILIA")));
+        assert!(super::name_matches_query("Equipe PnB", Some("equipe")));
+        assert!(!super::name_matches_query("Equipe PnB", Some("vendas")));
+    }
+
+    fn chat_jid(value: &str) -> Jid {
+        value.parse().expect("jid")
+    }
+
+    #[test]
+    fn status_broadcast_is_not_a_conversation() {
+        let chat = chat_jid("status@broadcast");
+        assert!(chat.is_status_broadcast());
+        assert!(!is_conversation(&chat));
+    }
+
+    #[test]
+    fn generic_broadcast_is_not_a_conversation() {
+        let chat = chat_jid("123456789@broadcast");
+        assert!(chat.is_broadcast_list());
+        assert!(!chat.is_status_broadcast());
+        assert!(!is_conversation(&chat));
+    }
+
+    #[test]
+    fn newsletter_is_not_a_conversation() {
+        let chat = chat_jid("120363298765432100@newsletter");
+        assert!(chat.is_newsletter());
+        assert!(!is_conversation(&chat));
+    }
+
+    #[test]
+    fn direct_and_group_chats_stay_conversations() {
+        assert!(is_conversation(&chat_jid("5551888888888@s.whatsapp.net")));
+        assert!(is_conversation(&chat_jid("120363021033254949@g.us")));
     }
 }
