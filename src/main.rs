@@ -4,6 +4,7 @@ mod checkin;
 mod config;
 mod error;
 mod history;
+mod inbound_media;
 mod mcp;
 mod media;
 mod observer;
@@ -14,7 +15,7 @@ use std::sync::Arc;
 
 use axum::{
     Router,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::{HeaderMap, Request, StatusCode, header::HeaderName},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -32,7 +33,7 @@ use crate::{
     history::{MessageHistory, history_path},
     observer::webhook_http_client,
     transcribe::Transcriber,
-    whatsapp::{personal::PersonalSession, service::WhatsAppService},
+    whatsapp::{personal::PersonalSession, phone::PhoneResolver, service::WhatsAppService},
 };
 
 #[derive(Clone)]
@@ -95,6 +96,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         info!("Check-in webhook is unset; send_checkin_message stays disabled");
     }
     let transcriber = Arc::new(Transcriber::new(config.transcribe.clone()));
+    let phones = Arc::new(PhoneResolver::new(config.br_ninth_digit_keep_ddds.clone()));
     if !transcriber.settings().enabled {
         info!("Inbound audio transcription is disabled");
     } else if !transcriber.settings().model_path.is_file() {
@@ -110,6 +112,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(checkin_gate.clone()),
         Arc::clone(&history),
         Arc::clone(&transcriber),
+        Arc::clone(&phones),
     )
     .await?;
     let personal = match personal_settings.clone() {
@@ -126,6 +129,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 settings.silence,
                 Arc::clone(&history),
                 Arc::clone(&transcriber),
+                Arc::clone(&phones),
             )
             .await
             {
@@ -213,10 +217,16 @@ fn protected_router(personal_enabled: bool, api_key: Arc<str>) -> Router<AppStat
         .route("/message/video", post(api::messages::send_video_message))
         .route("/message/image", post(api::messages::send_image_message))
         .route(
+            "/message/document",
+            post(api::messages::send_document_message)
+                .layer(DefaultBodyLimit::max(media::DOCUMENT_MAX_BODY_BYTES)),
+        )
+        .route(
             "/message/contact",
             post(api::messages::send_contact_message),
         )
         .route("/message/{id}/status", get(api::messages::message_status))
+        .route("/message/{id}/media", get(api::messages::message_media))
         .route("/contacts", post(api::messages::save_contact))
         .route("/whatsapp/status", get(api::whatsapp::status))
         .route("/whatsapp/qr", get(api::whatsapp::qr_code))
@@ -236,6 +246,10 @@ fn protected_router(personal_enabled: bool, api_key: Arc<str>) -> Router<AppStat
                 get(api::whatsapp::personal_status),
             )
             .route("/whatsapp/personal/qr", get(api::whatsapp::personal_qr))
+            .route(
+                "/whatsapp/personal/groups",
+                get(api::groups::list_personal_groups),
+            )
             .route("/assistant/message", post(api::assistant::send_message))
             .route("/assistant/escalate", post(api::assistant::escalate))
             .route("/assistant/close", post(api::assistant::close))
@@ -379,6 +393,58 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(authorized.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn document_route_accepts_a_json_body_larger_than_two_megabytes() {
+        async fn accept(
+            axum::Json(_request): axum::Json<crate::api::messages::DocumentMessageRequest>,
+        ) -> StatusCode {
+            StatusCode::NO_CONTENT
+        }
+
+        let default_app = Router::new().route("/message/document", axum::routing::post(accept));
+        let raised_app = Router::new().route(
+            "/message/document",
+            axum::routing::post(accept).layer(axum::extract::DefaultBodyLimit::max(
+                crate::media::DOCUMENT_MAX_BODY_BYTES,
+            )),
+        );
+        let payload = "A".repeat(3 * 1024 * 1024);
+        let body = serde_json::json!({
+            "to": "5551999999999",
+            "data_base64": payload
+        })
+        .to_string();
+        assert!(body.len() > 2 * 1024 * 1024);
+        assert!(body.len() < crate::media::DOCUMENT_MAX_BODY_BYTES);
+
+        let rejected = default_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/message/document")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let accepted = raised_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/message/document")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(accepted.status(), StatusCode::NO_CONTENT);
+        assert_ne!(accepted.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[tokio::test]

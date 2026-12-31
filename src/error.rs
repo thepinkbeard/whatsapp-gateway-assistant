@@ -20,12 +20,20 @@ pub enum AppError {
     GroupNotFound,
     #[error("message not found")]
     MessageNotFound,
+    #[error("message has no media")]
+    MessageHasNoMedia,
+    #[error("media is too large")]
+    MediaTooLarge,
+    #[error("media download is only available on the primary session")]
+    MediaPrimaryOnly,
     #[error("observer not found")]
     ObserverNotFound,
     #[error("failed to persist observer configuration")]
     StorageFailed,
     #[error("personal WhatsApp session is not enabled")]
     PersonalDisabled,
+    #[error("personal WhatsApp is not connected")]
+    PersonalNotConnected,
     #[error("check-in webhook is not configured")]
     CheckinDisabled,
     #[error("phone is not waiting on the assistant")]
@@ -69,8 +77,28 @@ impl IntoResponse for AppError {
                 "MESSAGE_NOT_FOUND",
                 Some("Message is unknown or its delivery status has expired"),
             ),
+            Self::MessageHasNoMedia => (
+                StatusCode::BAD_REQUEST,
+                "MESSAGE_HAS_NO_MEDIA",
+                Some("Message has no downloadable media"),
+            ),
+            Self::MediaTooLarge => (
+                StatusCode::BAD_REQUEST,
+                "MEDIA_TOO_LARGE",
+                Some("Media is larger than 20 MB"),
+            ),
+            Self::MediaPrimaryOnly => (
+                StatusCode::BAD_REQUEST,
+                "MEDIA_PRIMARY_ONLY",
+                Some("Media download is only available on the primary session"),
+            ),
             Self::ObserverNotFound => (StatusCode::NOT_FOUND, "OBSERVER_NOT_FOUND", None),
             Self::PersonalDisabled => (StatusCode::NOT_FOUND, "PERSONAL_DISABLED", None),
+            Self::PersonalNotConnected => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "PERSONAL_NOT_CONNECTED",
+                None,
+            ),
             Self::CheckinDisabled => (StatusCode::NOT_FOUND, "CHECKIN_DISABLED", None),
             Self::NotPending => (
                 StatusCode::CONFLICT,

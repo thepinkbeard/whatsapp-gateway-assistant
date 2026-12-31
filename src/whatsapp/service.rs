@@ -18,7 +18,7 @@ use whatsapp_rust::waproto::whatsapp::device_props::PlatformType;
 use crate::{
     config::InboundWebhook,
     error::AppError,
-    history::{Account, MessageHistory, NewMessage, record_seen},
+    history::{Account, MessageHistory, NewMessage, discard_if_non_conversational, record_seen},
     observer::{
         Observer, ObserverStore, SharedObserverStore, dispatch_if_watched, dispatch_inbound,
         matches_group_query, message_text, observer_store_path, parse_group_id,
@@ -26,6 +26,7 @@ use crate::{
     },
     transcribe::Transcriber,
     whatsapp::client::{Client, Jid},
+    whatsapp::phone::{ClientLookup, SharedPhoneResolver, without_brazil_ninth_digit},
 };
 use whatsapp_rust::wacore_binary::JidExt;
 
@@ -37,13 +38,35 @@ pub struct WhatsAppService {
     observers: SharedObserverStore,
     cues: ConversationCues,
     history: Arc<MessageHistory>,
+    phones: SharedPhoneResolver,
 }
 
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct GroupSummary {
     pub id: String,
     pub name: String,
     pub size: Option<u32>,
+}
+
+/// Maps participating-group metadata to the public summary, keeps groups whose
+/// subject matches `query`, and sorts by name then id.
+pub(crate) fn summarize_participating_groups(
+    groups: impl IntoIterator<Item = (String, String, Option<u32>)>,
+    query: Option<&str>,
+    name_matches: impl Fn(&str, Option<&str>) -> bool,
+) -> Vec<GroupSummary> {
+    let mut groups: Vec<_> = groups
+        .into_iter()
+        .map(|(id, name, size)| GroupSummary { id, name, size })
+        .filter(|group| name_matches(&group.name, query))
+        .collect();
+    groups.sort_by(|left, right| {
+        left.name
+            .to_lowercase()
+            .cmp(&right.name.to_lowercase())
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    groups
 }
 
 type TrackedMessages = Arc<RwLock<HashMap<String, TrackedMessage>>>;
@@ -89,12 +112,12 @@ struct ConversationCues {
 }
 
 #[derive(Clone)]
-struct StoredQuote {
-    message_id: String,
-    sender_jid: String,
-    chat_jid: String,
-    quoted_message: wa::Message,
-    created_at: Instant,
+pub(crate) struct StoredQuote {
+    pub(crate) message_id: String,
+    pub(crate) sender_jid: String,
+    pub(crate) chat_jid: String,
+    pub(crate) quoted_message: wa::Message,
+    pub(crate) created_at: Instant,
 }
 
 struct TypingSession {
@@ -112,6 +135,7 @@ impl WhatsAppService {
         checkin: Option<crate::checkin::CheckinGate>,
         history: Arc<MessageHistory>,
         transcriber: Arc<Transcriber>,
+        phones: SharedPhoneResolver,
     ) -> whatsapp_rust::anyhow::Result<(Self, BotHandle)> {
         if let Some(parent) = database_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -235,7 +259,13 @@ impl WhatsAppService {
                 let history = Arc::clone(&history_for_messages);
                 let transcriber = Arc::clone(&transcriber);
                 async move {
-                    let body = transcriber.display_text_for(&ctx).await;
+                    if discard_if_non_conversational(Account::Primary, &ctx) {
+                        return;
+                    }
+                    let body = transcriber
+                        .display_text_for(&ctx)
+                        .await
+                        .or_else(|| crate::inbound_media::media_placeholder(&ctx.message));
                     record_seen(&history, Account::Primary, &ctx, body.as_deref()).await;
                     note_direct_message(&cues, &ctx).await;
                     dispatch_if_watched(&observers, &http, &ctx, body.clone()).await;
@@ -262,6 +292,7 @@ impl WhatsAppService {
             observers,
             cues,
             history,
+            phones,
         };
         Ok((service, handle))
     }
@@ -270,29 +301,45 @@ impl WhatsAppService {
         self.client.is_connected()
     }
 
+    /// Downloads and decrypts inbound media from WhatsApp's CDN using stored keys.
+    pub async fn download_inbound_media(
+        &self,
+        params: &whatsapp_rust::download::DownloadParams,
+    ) -> Result<Vec<u8>, AppError> {
+        if !self.is_connected() {
+            return Err(AppError::WhatsAppNotConnected);
+        }
+        self.client
+            .download_from_params(params)
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    error = %crate::media::redact_urls_in_text(&error.to_string()),
+                    "Inbound WhatsApp media download failed"
+                );
+                AppError::MediaDownloadFailed
+            })
+    }
+
     pub async fn current_qr(&self) -> Option<String> {
         self.current_qr.read().await.clone()
     }
 
     pub async fn list_groups(&self, query: Option<&str>) -> Result<Vec<GroupSummary>, AppError> {
-        let mut groups: Vec<_> = self
-            .participating_groups()
-            .await?
-            .into_iter()
-            .map(|(jid, metadata)| GroupSummary {
-                id: jid.to_string(),
-                name: metadata.subject,
-                size: metadata.size.or(Some(metadata.participants.len() as u32)),
-            })
-            .filter(|group| matches_group_query(&group.name, query))
-            .collect();
-        groups.sort_by(|left, right| {
-            left.name
-                .to_lowercase()
-                .cmp(&right.name.to_lowercase())
-                .then_with(|| left.id.cmp(&right.id))
-        });
-        Ok(groups)
+        Ok(summarize_participating_groups(
+            self.participating_groups()
+                .await?
+                .into_iter()
+                .map(|(jid, metadata)| {
+                    (
+                        jid.to_string(),
+                        metadata.subject,
+                        metadata.size.or(Some(metadata.participants.len() as u32)),
+                    )
+                }),
+            query,
+            matches_group_query,
+        ))
     }
 
     pub async fn list_observers(&self) -> Vec<Observer> {
@@ -399,8 +446,8 @@ impl WhatsAppService {
 
     /// Sends `contact_phone` to `to` as a WhatsApp contact card.
     ///
-    /// `contact_phone` is already normalized. The card's `waid` prefers the
-    /// phone JID from `is_on_whatsapp` and falls back to that normalized number.
+    /// `contact_phone` is already normalized. The card's `waid` is the phone
+    /// WhatsApp registered, including the ninth digit when that is the live JID.
     pub async fn send_contact(
         &self,
         to: String,
@@ -420,26 +467,9 @@ impl WhatsAppService {
     }
 
     async fn contact_wa_user(&self, phone: &str) -> String {
-        if !self.client.is_connected() {
-            return phone.to_owned();
-        }
-        let query = Jid::pn(phone);
-        match self
-            .client
-            .contacts()
-            .is_on_whatsapp(std::slice::from_ref(&query))
+        self.phones
+            .resolve_or_fallback(&ClientLookup::new(&self.client), phone)
             .await
-        {
-            Ok(results) => wa_user_from_lookup(&results, phone),
-            Err(error) => {
-                warn!(
-                    phone = %mask_phone(phone),
-                    error = %error,
-                    "WhatsApp contact lookup failed; card uses the normalized number"
-                );
-                phone.to_owned()
-            }
-        }
     }
 
     pub async fn save_contact(
@@ -541,6 +571,129 @@ impl WhatsAppService {
             )
             .await?;
         self.send_message(phone, message, sent).await
+    }
+
+    /// Encrypts and uploads a document to WhatsApp's CDN, then sends it with
+    /// optional caption, filename and mimetype. When `reply_to` matches a
+    /// remembered inbound DM, the document quotes that message.
+    pub async fn send_document(
+        &self,
+        phone: String,
+        document: Vec<u8>,
+        caption: Option<String>,
+        mimetype: String,
+        filename: String,
+        reply_to: Option<String>,
+    ) -> Result<String, AppError> {
+        let masked_phone = mask_phone(&phone);
+        let (message, sent) = self
+            .uploaded_document_message(
+                document,
+                caption,
+                mimetype,
+                filename,
+                reply_to,
+                ImageUploadTarget::Phone(&masked_phone),
+            )
+            .await?;
+        self.send_message(phone, message, sent).await
+    }
+
+    /// Encrypts and uploads a document, then sends it to a group JID (`...@g.us`).
+    /// The session must already participate in that group. `caption` and
+    /// `reply_to` are optional; a group quote uses the original author without
+    /// the device suffix, same as [`Self::send_group_image`].
+    pub async fn send_group_document(
+        &self,
+        group_id: String,
+        document: Vec<u8>,
+        caption: Option<String>,
+        mimetype: String,
+        filename: String,
+        reply_to: Option<String>,
+    ) -> Result<String, AppError> {
+        let group_id = parse_group_id(&group_id)?;
+        self.ensure_participating_group(&group_id).await?;
+        let (message, sent) = self
+            .uploaded_document_message(
+                document,
+                caption,
+                mimetype,
+                filename,
+                reply_to,
+                ImageUploadTarget::Group(&group_id),
+            )
+            .await?;
+        self.send_group_message(group_id, message, sent).await
+    }
+
+    async fn uploaded_document_message(
+        &self,
+        document: Vec<u8>,
+        caption: Option<String>,
+        mimetype: String,
+        filename: String,
+        reply_to: Option<String>,
+        target: ImageUploadTarget<'_>,
+    ) -> Result<(wa::Message, Sent), AppError> {
+        if !self.client.is_connected() {
+            match target {
+                ImageUploadTarget::Phone(phone) => {
+                    warn!(phone = %phone, "WhatsApp document rejected because it is disconnected");
+                }
+                ImageUploadTarget::Group(group_id) => {
+                    warn!(group_id = %group_id, "WhatsApp document rejected because it is disconnected");
+                }
+            }
+            return Err(AppError::WhatsAppNotConnected);
+        }
+        let size = document.len();
+        let upload = self
+            .client
+            .upload(
+                document,
+                whatsapp_rust::wacore::download::MediaType::Document,
+                whatsapp_rust::upload::UploadOptions::default(),
+            )
+            .await
+            .map_err(|error| {
+                match target {
+                    ImageUploadTarget::Phone(phone) => {
+                        error!(phone = %phone, size, error = %error, "WhatsApp document upload failed");
+                    }
+                    ImageUploadTarget::Group(group_id) => {
+                        error!(group_id = %group_id, size, error = %error, "WhatsApp document upload failed");
+                    }
+                }
+                AppError::WhatsAppSendFailed
+            })?;
+        match target {
+            ImageUploadTarget::Phone(phone) => {
+                info!(phone = %phone, size, "WhatsApp document uploaded");
+            }
+            ImageUploadTarget::Group(group_id) => {
+                info!(group_id = %group_id, size, "WhatsApp document uploaded");
+            }
+        }
+        let context_info = self.quote_context(reply_to.as_deref()).await;
+        let sent = Sent::new(
+            "document",
+            caption
+                .clone()
+                .unwrap_or_else(|| format!("[documento: {filename}]")),
+        );
+        let message = whatsapp_rust::media::document_message(
+            upload,
+            whatsapp_rust::media::DocumentOptions {
+                caption,
+                mimetype: Some(mimetype),
+                file_name: Some(filename),
+                title: None,
+                context_info,
+                ..Default::default()
+            },
+        );
+        Ok((message, sent))
     }
 
     /// Encrypts and uploads an image, then sends it to a group JID (`...@g.us`).
@@ -647,22 +800,21 @@ impl WhatsAppService {
         }
 
         info!(phone = %masked_phone, "WhatsApp message send requested");
-        let recipient = Jid::pn(phone.clone());
-        let contact_results = self
-            .client
-            .contacts()
-            .is_on_whatsapp(std::slice::from_ref(&recipient))
+        let resolved = self
+            .phones
+            .resolve(&ClientLookup::new(&self.client), &phone)
             .await
-            .map_err(|error| {
-                error!(phone = %masked_phone, error = %error, "WhatsApp contact verification failed");
-                AppError::WhatsAppSendFailed
+            .inspect_err(|error| {
+                if matches!(
+                    error,
+                    AppError::InvalidRequest("Phone number is not registered on WhatsApp")
+                ) {
+                    warn!(phone = %masked_phone, "WhatsApp send rejected because recipient is not registered");
+                } else {
+                    error!(phone = %masked_phone, error = %error, "WhatsApp contact verification failed");
+                }
             })?;
-        if !contact_results.iter().any(|result| result.is_registered) {
-            warn!(phone = %masked_phone, "WhatsApp send rejected because recipient is not registered");
-            return Err(AppError::InvalidRequest(
-                "Phone number is not registered on WhatsApp",
-            ));
-        }
+        let recipient = Jid::pn(resolved);
         info!(phone = %masked_phone, "WhatsApp recipient verified");
 
         let message_id = self.client.generate_message_id();
@@ -805,7 +957,7 @@ impl WhatsAppService {
             None => {
                 warn!(
                     reply_to,
-                    "Reply target was not available; sending image without quote"
+                    "Reply target was not available; sending without quote"
                 );
                 None
             }
@@ -946,7 +1098,7 @@ async fn note_direct_message(cues: &ConversationCues, ctx: &MessageContext) {
         .await;
 }
 
-fn message_replying_to(text: String, quote: &StoredQuote) -> Option<wa::Message> {
+pub(crate) fn message_replying_to(text: String, quote: &StoredQuote) -> Option<wa::Message> {
     let context = quote_context_info(quote)?;
     Some(wa::Message::text_with_context(text, context))
 }
@@ -1158,27 +1310,14 @@ pub fn normalize_phone(value: &str) -> Result<String, AppError> {
     Ok(without_brazil_ninth_digit(normalized))
 }
 
-/// Celular brasileiro fica com um 9 a mais depois do DDD. O WhatsApp entrega na forma sem esse 9.
-fn without_brazil_ninth_digit(digits: String) -> String {
-    let bytes = digits.as_bytes();
-    if bytes.len() == 13 && digits.starts_with("55") && bytes[4] == b'9' {
-        let mut key = String::with_capacity(12);
-        key.push_str(&digits[..4]);
-        key.push_str(&digits[5..]);
-        return key;
-    }
-    digits
-}
-
 /// vCard 3.0 for a WhatsApp contact card.
 ///
-/// `wa_user` is the user part of the JID (digits). A Brazilian mobile stored as
-/// `55` + DDD + 8 digits gets the ninth digit back on the displayed number:
-/// `555126361529` is shown as `+55 51 92636-1529`. Any other number is `+`
-/// plus the digits. `wa_user` itself stays without that ninth digit.
+/// `wa_user` is the user part of the JID WhatsApp registered (digits). A
+/// Brazilian mobile stored as `55` + DDD + 8 digits gets the ninth digit back
+/// on the displayed number: `555126361529` is shown as `+55 51 92636-1529`.
+/// When WhatsApp registered the 13-digit form, `waid` keeps that ninth digit.
 fn contact_vcard(name: &str, wa_user: &str) -> String {
-    let wa_user = without_brazil_ninth_digit(wa_user.to_owned());
-    let display = format_contact_number(&wa_user);
+    let display = format_contact_number(wa_user);
     format!(
         "BEGIN:VCARD\nVERSION:3.0\nFN:{}\nTEL;type=CELL;type=VOICE;waid={wa_user}:{display}\nEND:VCARD",
         escape_vcard_text(name),
@@ -1192,11 +1331,16 @@ fn format_contact_number(digits: &str) -> String {
     display
 }
 
-/// `55` + DDD + 8 subscriber digits, the form [`without_brazil_ninth_digit`]
-/// stores. The card puts the 9 back (`555126361529` → `+55 51 92636-1529`).
-/// That sample's subscriber starts with 2, so the 9 is restored for every
-/// 12-digit `55` number, not only when the subscriber starts with 6–9.
+/// Display form of a Brazilian number. A 13-digit mobile already has the 9
+/// (`5511992654321` → `+55 11 99265-4321`). A 12-digit `55` number puts the 9
+/// back (`555126361529` → `+55 51 92636-1529`), including samples whose
+/// subscriber starts with 2.
 fn brazilian_mobile_display(digits: &str) -> Option<String> {
+    if digits.len() == 13 && digits.starts_with("55") && digits.as_bytes()[4] == b'9' {
+        let ddd = &digits[2..4];
+        let rest = &digits[4..];
+        return Some(format!("+55 {ddd} {}-{}", &rest[..5], &rest[5..]));
+    }
     if digits.len() != 12 || !digits.starts_with("55") {
         return None;
     }
@@ -1234,31 +1378,6 @@ fn contact_card_message(name: String, vcard: String) -> wa::Message {
     }
 }
 
-fn wa_user_from_lookup(results: &[whatsapp_rust::IsOnWhatsAppResult], fallback: &str) -> String {
-    let result = results
-        .iter()
-        .find(|result| result.is_registered)
-        .or_else(|| results.first());
-    canonical_wa_user(
-        result.map(|result| &result.jid),
-        result.and_then(|result| result.pn_jid.as_ref()),
-        fallback,
-    )
-}
-
-fn canonical_wa_user(primary: Option<&Jid>, alternate: Option<&Jid>, fallback: &str) -> String {
-    let user = primary
-        .and_then(phone_user)
-        .or_else(|| alternate.and_then(phone_user))
-        .unwrap_or(fallback);
-    without_brazil_ninth_digit(user.to_owned())
-}
-
-fn phone_user(jid: &Jid) -> Option<&str> {
-    let user = jid.user();
-    (jid.is_pn() && !user.is_empty()).then_some(user)
-}
-
 pub(crate) fn mask_phone(phone: &str) -> String {
     let visible_prefix = phone.chars().take(5).collect::<String>();
     let visible_suffix = phone
@@ -1291,9 +1410,9 @@ mod tests {
 
     use super::{
         DeliveryStatus, StoredQuote, TRACKED_MESSAGE_TTL, TrackedMessage, TrackedMessages,
-        advance_status, bold_copy_code, canonical_wa_user, contact_card_message, contact_vcard,
-        delivery_status, message_replying_to, normalize_phone, note_delivery_status,
-        quick_reply_message, quote_context_info, status_from_receipt, track_message,
+        advance_status, bold_copy_code, contact_card_message, contact_vcard, delivery_status,
+        message_replying_to, normalize_phone, note_delivery_status, quick_reply_message,
+        quote_context_info, status_from_receipt, track_message,
     };
     use crate::whatsapp::client::Jid;
     use whatsapp_rust::prelude::*;
@@ -1532,6 +1651,36 @@ mod tests {
     }
 
     #[test]
+    fn normalization_keeps_storage_keys_without_the_ninth_digit() {
+        // History, whitelist, check-in and assistant still key on the 12-digit
+        // form. Delivery later asks WhatsApp which JID is registered.
+        assert!(matches!(
+            normalize_phone("+55 (11) 93300-1448").as_deref(),
+            Ok("551133001448")
+        ));
+        assert!(matches!(
+            normalize_phone("5511933001448").as_deref(),
+            Ok("551133001448")
+        ));
+        assert!(matches!(
+            normalize_phone("5519997018499").as_deref(),
+            Ok("551997018499")
+        ));
+        assert!(matches!(
+            normalize_phone("5592995063692").as_deref(),
+            Ok("559295063692")
+        ));
+        assert!(matches!(
+            normalize_phone("14155552671").as_deref(),
+            Ok("14155552671")
+        ));
+        assert_eq!(
+            normalize_phone("551133001448").ok(),
+            normalize_phone("5511933001448").ok()
+        );
+    }
+
+    #[test]
     fn rejects_invalid_phone_values() {
         for phone in [
             "",
@@ -1655,18 +1804,29 @@ mod tests {
 
     #[test]
     fn contact_vcard_restores_the_brazilian_ninth_digit() {
-        let with_nine = contact_vcard("Ana Silva", "5551926361529");
         let without_nine = contact_vcard("Ana Silva", "555126361529");
-        let expected = "\
+        assert_eq!(
+            without_nine,
+            "\
 BEGIN:VCARD
 VERSION:3.0
 FN:Ana Silva
 TEL;type=CELL;type=VOICE;waid=555126361529:+55 51 92636-1529
-END:VCARD";
-        assert_eq!(with_nine, expected);
-        assert_eq!(without_nine, expected);
+END:VCARD"
+        );
 
-        let mobile = contact_vcard("Ana", "5551987654321");
+        let with_nine = contact_vcard("Ana Silva", "5551926361529");
+        assert_eq!(
+            with_nine,
+            "\
+BEGIN:VCARD
+VERSION:3.0
+FN:Ana Silva
+TEL;type=CELL;type=VOICE;waid=5551926361529:+55 51 92636-1529
+END:VCARD"
+        );
+
+        let mobile = contact_vcard("Ana", "555187654321");
         assert_eq!(
             mobile,
             "\
@@ -1700,25 +1860,6 @@ END:VCARD"
             .expect("contact message");
         assert_eq!(contact.display_name.as_deref(), Some("Ana"));
         assert_eq!(contact.vcard.as_deref(), Some(vcard.as_str()));
-    }
-
-    #[test]
-    fn contact_wa_user_prefers_a_phone_jid_and_strips_the_ninth_digit() {
-        let with_nine = Jid::pn("5551926361529");
-        assert_eq!(
-            canonical_wa_user(Some(&with_nine), None, "14155552671"),
-            "555126361529"
-        );
-        let lid = Jid::lid("100000001");
-        let pn = Jid::pn("14155552671");
-        assert_eq!(
-            canonical_wa_user(Some(&lid), Some(&pn), "555126361529"),
-            "14155552671"
-        );
-        assert_eq!(
-            canonical_wa_user(None, None, "5551926361529"),
-            "555126361529"
-        );
     }
 
     #[test]

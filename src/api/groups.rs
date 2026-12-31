@@ -23,3 +23,11 @@ pub async fn list_groups(
     let groups = state.whatsapp.list_groups(query.q.as_deref()).await?;
     Ok(Json(GroupsResponse { groups }))
 }
+
+pub async fn list_personal_groups(
+    State(state): State<AppState>,
+    Query(query): Query<ListGroupsQuery>,
+) -> Result<Json<GroupsResponse>, AppError> {
+    let groups = crate::api::personal::perform_list_groups(&state, query.q.as_deref()).await?;
+    Ok(Json(GroupsResponse { groups }))
+}
