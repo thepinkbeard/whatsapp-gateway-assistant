@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use reqwest::Client;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use whatsapp_rust::prelude::wa::{ContextInfo, Message as WaMessage};
 use whatsapp_rust::prelude::{Jid, MessageContext, MessageExt};
@@ -12,10 +12,11 @@ use crate::{
     config::InboundWebhook,
     history::{Account, MessageHistory, discard_if_non_conversational, quoted_sender_phone},
     inbound_media::{MediaMeta, extract_meta},
+    takeover::{IncomingAction, TakeoverGate},
     whatsapp::service::normalize_phone,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuotedMessagePayload {
     pub message_id: String,
     pub sender_id: Option<String>,
@@ -23,9 +24,9 @@ pub struct QuotedMessagePayload {
     pub text: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboundMessagePayload {
-    pub event: &'static str,
+    pub event: String,
     pub message_id: String,
     pub is_group: bool,
     pub chat_id: String,
@@ -40,6 +41,9 @@ pub struct InboundMessagePayload {
     pub quote: Option<QuotedMessagePayload>,
     #[serde(flatten)]
     pub media: MediaMeta,
+    /// Set when the gateway resumes the assistant after a human went silent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resumed_after_human_timeout: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -83,7 +87,7 @@ pub fn build_inbound_payload_with_context(
     quote: Option<QuotedMessagePayload>,
 ) -> InboundMessagePayload {
     InboundMessagePayload {
-        event: "inbound_message",
+        event: "inbound_message".to_owned(),
         message_id,
         is_group,
         chat_id,
@@ -97,6 +101,14 @@ pub fn build_inbound_payload_with_context(
         replied_to_me: false,
         quote,
         media: MediaMeta::none(),
+        resumed_after_human_timeout: false,
+    }
+}
+
+impl InboundMessagePayload {
+    pub fn with_human_timeout_marker(mut self) -> Self {
+        self.resumed_after_human_timeout = true;
+        self
     }
 }
 
@@ -310,6 +322,7 @@ pub async fn dispatch_inbound(
     assistant: Option<&AssistantGate>,
     checkin: Option<&CheckinGate>,
     history: &MessageHistory,
+    takeover: Option<&TakeoverGate>,
     text: Option<String>,
 ) {
     if discard_if_non_conversational(Account::Primary, ctx) {
@@ -353,6 +366,29 @@ pub async fn dispatch_inbound(
     );
     payload.replied_to_me = replied_to_me;
     apply_media(&mut payload, extract_meta(&ctx.message));
+    if let Some(takeover) = takeover {
+        match takeover.decide_inbound(&payload, Utc::now()).await {
+            IncomingAction::Hold => {
+                takeover.hold(payload, Utc::now()).await;
+                return;
+            }
+            IncomingAction::ReleaseAfterHours => {
+                if let Some(phone) = payload
+                    .sender_phone
+                    .as_deref()
+                    .and_then(|phone| normalize_phone(phone).ok())
+                {
+                    let held = takeover.release_after_hours(&phone).await;
+                    if let Some(webhook) = webhook {
+                        for held_payload in held {
+                            dispatch_inbound_webhook(http.clone(), webhook.clone(), held_payload);
+                        }
+                    }
+                }
+            }
+            IncomingAction::Forward => {}
+        }
+    }
     if !payload.is_group
         && let Some(phone) = payload.sender_phone.clone()
     {

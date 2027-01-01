@@ -6,4 +6,5 @@ pub mod history;
 pub mod messages;
 pub mod observers;
 pub mod personal;
+pub mod takeover;
 pub mod whatsapp;

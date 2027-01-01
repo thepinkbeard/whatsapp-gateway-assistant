@@ -24,6 +24,7 @@ use crate::{
         matches_group_query, message_text, observer_store_path, parse_group_id,
         resolve_sender_phone, validate_bearer_token, validate_webhook_url, webhook_http_client,
     },
+    takeover::TakeoverGate,
     transcribe::Transcriber,
     whatsapp::client::{Client, Jid},
     whatsapp::phone::{ClientLookup, SharedPhoneResolver, without_brazil_ninth_digit},
@@ -39,6 +40,7 @@ pub struct WhatsAppService {
     cues: ConversationCues,
     history: Arc<MessageHistory>,
     phones: SharedPhoneResolver,
+    takeover: TakeoverGate,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -136,6 +138,7 @@ impl WhatsAppService {
         history: Arc<MessageHistory>,
         transcriber: Arc<Transcriber>,
         phones: SharedPhoneResolver,
+        takeover: TakeoverGate,
     ) -> whatsapp_rust::anyhow::Result<(Self, BotHandle)> {
         if let Some(parent) = database_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -157,6 +160,8 @@ impl WhatsAppService {
         let cues = ConversationCues::new();
         let cues_for_messages = cues.clone();
         let history_for_messages = Arc::clone(&history);
+        let takeover_for_messages = takeover.clone();
+        let takeover_for_sends = takeover.clone();
 
         let bot = Bot::builder()
             .with_backend(store)
@@ -258,6 +263,7 @@ impl WhatsAppService {
                 let cues = cues_for_messages.clone();
                 let history = Arc::clone(&history_for_messages);
                 let transcriber = Arc::clone(&transcriber);
+                let takeover = takeover_for_messages.clone();
                 async move {
                     if discard_if_non_conversational(Account::Primary, &ctx) {
                         return;
@@ -267,6 +273,7 @@ impl WhatsAppService {
                         .await
                         .or_else(|| crate::inbound_media::media_placeholder(&ctx.message));
                     record_seen(&history, Account::Primary, &ctx, body.as_deref()).await;
+                    takeover.observe_outgoing(&ctx).await;
                     note_direct_message(&cues, &ctx).await;
                     dispatch_if_watched(&observers, &http, &ctx, body.clone()).await;
                     dispatch_inbound(
@@ -276,6 +283,7 @@ impl WhatsAppService {
                         assistant.as_ref(),
                         checkin.as_ref(),
                         &history,
+                        Some(&takeover),
                         body,
                     )
                     .await;
@@ -293,6 +301,7 @@ impl WhatsAppService {
             cues,
             history,
             phones,
+            takeover: takeover_for_sends,
         };
         Ok((service, handle))
     }
@@ -819,6 +828,14 @@ impl WhatsAppService {
 
         let message_id = self.client.generate_message_id();
         track_message(&self.tracked_messages, &message_id, &masked_phone).await;
+        if let Err(error) = self
+            .takeover
+            .store
+            .remember_gateway_send(&message_id, chrono::Utc::now())
+            .await
+        {
+            warn!(message_id = %message_id, error = %error, "Gateway send id was not stored for human takeover");
+        }
         let send_options = SendOptions::default().with_message_id(message_id.clone());
         match self
             .client
@@ -832,6 +849,9 @@ impl WhatsAppService {
                     "WhatsApp message submitted to WhatsApp"
                 );
                 self.remember_sent(&result.message_id, &phone, sent).await;
+                if let Err(error) = self.takeover.store.note_outgoing(&phone).await {
+                    warn!(phone = %masked_phone, error = %error, "Human takeover did not record the API reply");
+                }
                 Ok(result.message_id)
             }
             Err(error) => {
@@ -863,6 +883,14 @@ impl WhatsAppService {
 
         let message_id = self.client.generate_message_id();
         track_message(&self.tracked_messages, &message_id, &group_id).await;
+        if let Err(error) = self
+            .takeover
+            .store
+            .remember_gateway_send(&message_id, chrono::Utc::now())
+            .await
+        {
+            warn!(message_id = %message_id, error = %error, "Gateway group send id was not stored for human takeover");
+        }
         let send_options = SendOptions::default().with_message_id(message_id.clone());
         match self
             .client
