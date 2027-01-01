@@ -3,7 +3,7 @@
 //! are fetched from WhatsApp on demand while the 24-hour history window lasts.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use whatsapp_rust::download::{DownloadParams, MediaType};
 use whatsapp_rust::prelude::wa::Message as WaMessage;
 
@@ -17,7 +17,7 @@ pub const INBOUND_MEDIA_MAX_BYTES: usize = 20 * 1024 * 1024;
 pub const INBOUND_MEDIA_MAX_BODY_BYTES: usize = 30 * 1024 * 1024;
 
 /// Public attachment fields added to webhooks and `get_recent_messages`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaMeta {
     pub has_media: bool,
     pub media_type: Option<String>,

@@ -17,6 +17,7 @@ Na primeira inicialização, consulte `GET /whatsapp/qr` com `X-API-Key` para ob
 - `GET /health` — público.
 - `GET /whatsapp/status` — protegido.
 - `GET /whatsapp/qr` — protegido.
+- `GET /human-takeover` — protegido; lista conversas diretas em atendimento humano.
 - `POST /message` — protegido; envia texto simples:
 
   ```json
@@ -278,6 +279,37 @@ Quando a mensagem traz anexo, `has_media` vem `true` e `media_type` é
 legenda dispara o webhook com o mesmo marcador do histórico, por exemplo
 `[documento: contrato.pdf]`. Os campos novos são aditivos.
 
+## Atendimento humano
+
+Quando a equipe responde um paciente pelo celular ou pelo WhatsApp Web, o
+gateway coloca aquela conversa direta em modo humano. No horário comercial
+(segunda a sexta, 08:00–17:59, `America/Sao_Paulo`) a próxima mensagem do
+paciente **não** vai ao webhook do assistente. Fora desse horário, ou no
+fim de semana, a mensagem segue normalmente e o modo humano é encerrado.
+
+Se o paciente escreveu e ninguém da conta respondeu por mais de 30 minutos,
+o gateway encerra o modo humano e encaminha as mensagens retidas com
+`resumed_after_human_timeout: true`. Um novo envio humano recoloca o chat
+em modo humano. Grupos não entram nessa regra. O número `555182456663`
+sempre é encaminhado.
+
+O gateway distingue o envio da API/MCP do envio humano pelos ids que ele
+mesmo gerou (persistidos em `data/human_takeover.json`) e pelo aparelho
+remetente: o eco deste companion não conta como humano; celular (aparelho
+0) e outro WhatsApp Web contam. O estado sobrevive a restart.
+
+Variáveis opcionais:
+
+| Variável | Padrão | Notas |
+| --- | --- | --- |
+| `HUMAN_TAKEOVER_TIMEOUT_MINUTES` | `30` | minutos sem resposta após a mensagem do paciente |
+| `HUMAN_TAKEOVER_EXEMPT_PHONES` | (só o dono) | lista separada por vírgula; `555182456663` entra sempre |
+
+`GET /human-takeover` e a ferramenta MCP `list_human_mode_chats` listam os
+chats em modo humano. Para implantar, atualize a imagem, acrescente as
+variáveis se quiser mudar o padrão e reinicie o processo. O arquivo
+`human_takeover.json` fica ao lado de `whatsapp.db` em `data/`.
+
 `mentioned_me` é `true` quando `mentioned_jids` inclui o telefone ou o LID da
 conta da Preto no Branco. `mentioned_jids` é a lista crua do WhatsApp (pode
 vir vazia). `replied_to_me` é `true` só em grupo, quando a mensagem cita uma
@@ -498,7 +530,7 @@ O assistente pessoal (`send_assistant_message` / `PERSONAL_WEBHOOK_URL`) e
 `escalate_to_oncall` continuam como estão. Se o mesmo telefone estiver armado
 nos dois, o check-in ganha e a resposta não vai ao plantão.
 
-Com `MCP_TOKEN`, as ferramentas existem em `POST /mcp` (`Authorization: Bearer <MCP_TOKEN>`), com os nomes `send_message`, `send_assistant_message`, `send_personal_message`, `list_personal_groups`, `send_image`, `send_document`, `send_contact`, `send_group_message`, `send_checkin_message`, `close_checkin_chat`, `escalate_to_oncall`, `close_assistant_chat`, `list_recent_chats`, `get_recent_messages` e `download_media`. `send_message` envia texto 1:1 pela sessão principal (`to`, `message` e `reply_to` opcional) sem exigir `PERSONAL_*` nem `CHECKIN_*` e sem armar espera. `send_personal_message` envia pela sessão pessoal (`to`, `message`, `reply_to` opcional); `to` aceita telefone com DDI ou JID terminado em `@g.us`. Sem a sessão pessoal habilitada a ferramenta responde que ela não está habilitada; desconectada, que não está conectada. `send_group_message` recebe `chat_id` (`...@g.us`), `message` e `reply_to` opcional. `send_checkin_message` recebe `to`, `message` e `reply_to` opcional. `send_image` usa a mesma allowlist `MEDIA_ALLOWED_HOSTS` que `POST /message/image`; `to` aceita telefone com DDI ou JID terminado em `@g.us`. `send_document` envia PDF ou outro arquivo pela sessão da Preto no Branco (`to`, exatamente um de `data_base64` ou `url`; `filename`, `caption`, `reply_to` e `mimetype` opcionais). `to` aceita telefone com DDI ou JID terminado em `@g.us`. O arquivo decodificado tem no máximo 20 MB. `url` segue a mesma allowlist de `send_image`. `send_contact` envia o mesmo cartão de `POST /message/contact` (`to`, `name`, `phone`). `list_recent_chats` lista conversas das últimas 24 horas (mesmos parâmetros de `GET /messages/chats`) — use `query` com o nome do grupo (ex.: `Preto no Branco`) e passe o `id` retornado em `get_recent_messages`. Na sessão pessoal, grupo só entra nessa lista quando houve envio gravado na janela; para descobrir os grupos em que o WhatsApp pessoal já participa, use `list_personal_groups` (`query` opcional, case e acento indiferentes). Cada item traz `id` (`chat_id` terminado em `@g.us`) e `name`; esse `id` serve em `send_personal_message` e `get_recent_messages`. Sem a sessão pessoal habilitada a ferramenta responde que ela não está habilitada; desconectada, que não está conectada. `get_recent_messages` lê o [histórico das últimas 24 horas](#histórico-das-últimas-24-horas) com os mesmos parâmetros de `GET /messages/recent`. Cada mensagem traz `has_media`, `media_type`, `filename`, `mimetype` e `size`. `download_media` baixa o anexo recebido na primary (`message_id`; `chat` e `account` opcionais) e devolve `data_base64`, `filename`, `mimetype`, `size` e `media_type`, no mesmo limite de 20 MB e na mesma janela de 24 horas de `GET /message/{id}/media`. O host precisa estar em `MCP_ALLOWED_HOSTS`. As ferramentas do assistente pessoal continuam exigindo a sessão pessoal. O prompt para o Grok está em [`docs/assistente-pessoal.md`](docs/assistente-pessoal.md).
+Com `MCP_TOKEN`, as ferramentas existem em `POST /mcp` (`Authorization: Bearer <MCP_TOKEN>`), com os nomes `send_message`, `send_assistant_message`, `send_personal_message`, `list_personal_groups`, `send_image`, `send_document`, `send_contact`, `send_group_message`, `send_checkin_message`, `close_checkin_chat`, `escalate_to_oncall`, `close_assistant_chat`, `list_recent_chats`, `get_recent_messages`, `download_media` e `list_human_mode_chats`. `send_message` envia texto 1:1 pela sessão principal (`to`, `message` e `reply_to` opcional) sem exigir `PERSONAL_*` nem `CHECKIN_*` e sem armar espera. `send_personal_message` envia pela sessão pessoal (`to`, `message`, `reply_to` opcional); `to` aceita telefone com DDI ou JID terminado em `@g.us`. Sem a sessão pessoal habilitada a ferramenta responde que ela não está habilitada; desconectada, que não está conectada. `send_group_message` recebe `chat_id` (`...@g.us`), `message` e `reply_to` opcional. `send_checkin_message` recebe `to`, `message` e `reply_to` opcional. `send_image` usa a mesma allowlist `MEDIA_ALLOWED_HOSTS` que `POST /message/image`; `to` aceita telefone com DDI ou JID terminado em `@g.us`. `send_document` envia PDF ou outro arquivo pela sessão da Preto no Branco (`to`, exatamente um de `data_base64` ou `url`; `filename`, `caption`, `reply_to` e `mimetype` opcionais). `to` aceita telefone com DDI ou JID terminado em `@g.us`. O arquivo decodificado tem no máximo 20 MB. `url` segue a mesma allowlist de `send_image`. `send_contact` envia o mesmo cartão de `POST /message/contact` (`to`, `name`, `phone`). `list_recent_chats` lista conversas das últimas 24 horas (mesmos parâmetros de `GET /messages/chats`) — use `query` com o nome do grupo (ex.: `Preto no Branco`) e passe o `id` retornado em `get_recent_messages`. Na sessão pessoal, grupo só entra nessa lista quando houve envio gravado na janela; para descobrir os grupos em que o WhatsApp pessoal já participa, use `list_personal_groups` (`query` opcional, case e acento indiferentes). Cada item traz `id` (`chat_id` terminado em `@g.us`) e `name`; esse `id` serve em `send_personal_message` e `get_recent_messages`. Sem a sessão pessoal habilitada a ferramenta responde que ela não está habilitada; desconectada, que não está conectada. `get_recent_messages` lê o [histórico das últimas 24 horas](#histórico-das-últimas-24-horas) com os mesmos parâmetros de `GET /messages/recent`. Cada mensagem traz `has_media`, `media_type`, `filename`, `mimetype` e `size`. `download_media` baixa o anexo recebido na primary (`message_id`; `chat` e `account` opcionais) e devolve `data_base64`, `filename`, `mimetype`, `size` e `media_type`, no mesmo limite de 20 MB e na mesma janela de 24 horas de `GET /message/{id}/media`. O host precisa estar em `MCP_ALLOWED_HOSTS`. As ferramentas do assistente pessoal continuam exigindo a sessão pessoal. O prompt para o Grok está em [`docs/assistente-pessoal.md`](docs/assistente-pessoal.md).
 
 Exemplos prontos para a CLI do HTTPie estão em [`httpie/`](httpie/README.md).
 

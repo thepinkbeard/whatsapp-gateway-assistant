@@ -15,6 +15,15 @@ pub struct Config {
     pub media: MediaSettings,
     pub transcribe: TranscribeSettings,
     pub br_ninth_digit_keep_ddds: crate::whatsapp::phone::KeepNinthDigitDdds,
+    pub takeover: TakeoverSettings,
+}
+
+/// Human takeover: 1:1 chats pause the assistant while staff reply from the
+/// phone or WhatsApp Web. The clinic owner stays exempt.
+#[derive(Clone, Debug)]
+pub struct TakeoverSettings {
+    pub timeout: std::time::Duration,
+    pub exempt_phones: std::collections::HashSet<String>,
 }
 
 /// Local whisper.cpp transcription of inbound voice notes. All fields optional
@@ -125,6 +134,10 @@ pub enum ConfigError {
     InvalidWhisperThreads,
     #[error("{0}")]
     InvalidBrNinthDigitKeepDdds(&'static str),
+    #[error("HUMAN_TAKEOVER_TIMEOUT_MINUTES must be a positive integer")]
+    InvalidTakeoverTimeout,
+    #[error("{0}")]
+    InvalidTakeoverExemptPhones(&'static str),
 }
 
 impl Config {
@@ -157,6 +170,7 @@ impl Config {
             env::var("BR_NINTH_DIGIT_KEEP_DDDS").ok().as_deref(),
         )
         .map_err(ConfigError::InvalidBrNinthDigitKeepDdds)?;
+        let takeover = takeover_from_env()?;
 
         Ok(Self {
             host,
@@ -172,8 +186,29 @@ impl Config {
             media,
             transcribe,
             br_ninth_digit_keep_ddds,
+            takeover,
         })
     }
+}
+
+fn takeover_from_env() -> Result<TakeoverSettings, ConfigError> {
+    let timeout_minutes = required_positive(
+        "HUMAN_TAKEOVER_TIMEOUT_MINUTES",
+        30,
+        ConfigError::InvalidTakeoverTimeout,
+    )?;
+    let exempt_phones = crate::takeover::parse_exempt_phones(
+        env::var("HUMAN_TAKEOVER_EXEMPT_PHONES").ok().as_deref(),
+    )
+    .map_err(ConfigError::InvalidTakeoverExemptPhones)?;
+    Ok(TakeoverSettings {
+        timeout: Duration::from_secs(
+            timeout_minutes
+                .checked_mul(60)
+                .ok_or(ConfigError::InvalidTakeoverTimeout)?,
+        ),
+        exempt_phones,
+    })
 }
 
 pub fn transcribe_from_parts(

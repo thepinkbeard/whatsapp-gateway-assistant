@@ -8,6 +8,7 @@ mod inbound_media;
 mod mcp;
 mod media;
 mod observer;
+mod takeover;
 mod transcribe;
 mod whatsapp;
 
@@ -32,6 +33,7 @@ use crate::{
     config::{InboundWebhook, McpSettings, MediaSettings, PersonalSettings},
     history::{MessageHistory, history_path},
     observer::webhook_http_client,
+    takeover::{TakeoverGate, TakeoverStore, store_path as takeover_store_path},
     transcribe::Transcriber,
     whatsapp::{personal::PersonalSession, phone::PhoneResolver, service::WhatsAppService},
 };
@@ -48,6 +50,7 @@ pub struct AppState {
     inbound_webhook: Option<InboundWebhook>,
     media: MediaSettings,
     history: Arc<MessageHistory>,
+    takeover: TakeoverGate,
 }
 
 #[tokio::main]
@@ -97,6 +100,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let transcriber = Arc::new(Transcriber::new(config.transcribe.clone()));
     let phones = Arc::new(PhoneResolver::new(config.br_ninth_digit_keep_ddds.clone()));
+    let takeover_store = Arc::new(TakeoverStore::load(takeover_store_path(
+        &config.whatsapp_database_path,
+    ))?);
+    let takeover = TakeoverGate {
+        store: takeover_store,
+        settings: config.takeover.clone(),
+    };
     if !transcriber.settings().enabled {
         info!("Inbound audio transcription is disabled");
     } else if !transcriber.settings().model_path.is_file() {
@@ -113,6 +123,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&history),
         Arc::clone(&transcriber),
         Arc::clone(&phones),
+        takeover.clone(),
     )
     .await?;
     let personal = match personal_settings.clone() {
@@ -148,6 +159,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         info!("Personal WhatsApp session has no webhook; unanswered chats will not be sent");
     }
+    let takeover_timeout = match config.inbound_webhook.clone() {
+        Some(webhook) => {
+            let gate = takeover.clone();
+            let http = http.clone();
+            Some(tokio::spawn(async move {
+                takeover::run_timeout_loop(gate, http, webhook).await;
+            }))
+        }
+        None => {
+            info!(
+                "Inbound webhook is unset; human takeover timeout will not forward held messages"
+            );
+            None
+        }
+    };
     let silence = match (
         assistant.clone(),
         personal_settings
@@ -180,6 +206,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         inbound_webhook: config.inbound_webhook.clone(),
         media: config.media.clone(),
         history,
+        takeover,
     };
     let protected = protected_router(personal_settings.is_some(), state.api_key.clone());
     let mut app = Router::new()
@@ -194,6 +221,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     info!("HTTP server stopped; shutting down WhatsApp client");
     if let Some(task) = silence {
+        task.abort();
+    }
+    if let Some(task) = takeover_timeout {
         task.abort();
     }
     prune.abort();
@@ -233,6 +263,7 @@ fn protected_router(personal_enabled: bool, api_key: Arc<str>) -> Router<AppStat
         .route("/groups", get(api::groups::list_groups))
         .route("/messages/recent", get(api::history::recent_messages))
         .route("/messages/chats", get(api::history::recent_chats))
+        .route("/human-takeover", get(api::takeover::list_human_mode))
         .route(
             "/group-observers",
             put(api::observers::upsert_observer)

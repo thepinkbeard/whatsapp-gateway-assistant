@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::{
     AppState,
-    api::{assistant, checkin, history, messages, personal},
+    api::{assistant, checkin, history, messages, personal, takeover},
 };
 
 #[derive(Clone)]
@@ -213,6 +213,13 @@ struct DownloadMediaParams {
 
 #[tool_router]
 impl GatewayMcp {
+    #[tool(
+        description = "Lista conversas diretas em atendimento humano. Somente leitura. Cada item traz phone, human_since, held_count (mensagens do paciente ainda sem resposta, retidas no horário comercial) e oldest_held_at. Enquanto o chat está nessa lista e é dia útil das 08:00 às 17:59 em America/Sao_Paulo, a mensagem do paciente não vai ao webhook do assistente. Fora desse horário, ou depois de 30 minutos sem resposta humana, o gateway libera o chat e encaminha de novo."
+    )]
+    async fn list_human_mode_chats(&self) -> Result<CallToolResult, McpError> {
+        json_ok(&json!({ "chats": takeover::list_human_mode_chats(&self.state).await }))
+    }
+
     #[tool(
         description = "Lista conversas (diretas e grupos) com tráfego nas últimas 24 horas, da mais recente para a mais antiga. Use quando precisar descobrir o id de um grupo (termina em @g.us) ou o telefone de um contato pelo nome. query filtra o nome (case e acento indiferentes). Cada item traz id para passar em get_recent_messages: telefone na conversa direta, chat_id @g.us no grupo. name pode ser null se o gateway ainda não viu o assunto do grupo ou o push name do contato. Só aparece quem teve mensagem na janela de 24 horas. Na sessão pessoal, grupos sem envio gravado nessa janela não aparecem; para listar os grupos em que o WhatsApp pessoal participa, use list_personal_groups."
     )]
