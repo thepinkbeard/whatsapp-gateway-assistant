@@ -24,10 +24,11 @@ use crate::{
 ///
 /// WhatsApp registration of a phone number (and whether that account lives
 /// with or without the Brazilian ninth digit) almost never changes within a
-/// day. Twenty-four hours matches the history window and the tracked-message
-/// TTL, so a retry or a follow-up send in the same conversation does not pay
-/// for another usync IQ. After a day the next send asks WhatsApp again, in
-/// case the number was ported or the registered form changed.
+/// day. Twenty-four hours matches the tracked-message TTL, so a retry or a
+/// follow-up send in the same conversation does not pay for another usync IQ.
+/// After a day the next send asks WhatsApp again, in case the number was
+/// ported or the registered form changed. The history window is independent
+/// (`HISTORY_RETENTION_HOURS`).
 pub const RESOLUTION_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 const NOT_REGISTERED: &str = "Phone number is not registered on WhatsApp";

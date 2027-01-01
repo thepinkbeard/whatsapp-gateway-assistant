@@ -315,6 +315,7 @@ pub struct CheckinReplyPayload {
     pub pending_phone: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn dispatch_inbound(
     http: &Client,
     webhook: Option<&InboundWebhook>,

@@ -299,7 +299,7 @@ pub async fn message_media(
 }
 
 /// Shared by HTTP `GET /message/{id}/media` and the MCP `download_media` tool.
-/// Only the primary session is supported. Keys live in the 24-hour history.
+/// Only the primary session is supported. Keys live in the history window.
 pub async fn perform_download_media(
     state: &AppState,
     message_id: &str,

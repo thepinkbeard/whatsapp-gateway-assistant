@@ -49,7 +49,7 @@ pub async fn recent_messages(
     Ok(Json(RecentResponse { messages }))
 }
 
-/// Last messages of one conversation in the 24-hour window, oldest first.
+/// Last messages of one conversation in the retention window, oldest first.
 pub async fn perform_recent(
     state: &AppState,
     chat: &str,
@@ -78,7 +78,7 @@ pub async fn recent_chats(
     Ok(Json(RecentChatsResponse { chats }))
 }
 
-/// Conversations with traffic in the 24-hour window, most recent last-message first.
+/// Conversations with traffic in the retention window, most recent last-message first.
 pub async fn perform_recent_chats(
     state: &AppState,
     account: Option<&str>,
