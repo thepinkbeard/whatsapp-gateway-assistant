@@ -130,6 +130,7 @@ struct TypingSession {
 }
 
 impl WhatsAppService {
+    #[allow(clippy::too_many_arguments)]
     pub async fn start(
         database_path: &Path,
         inbound_webhook: Option<InboundWebhook>,

@@ -66,9 +66,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let address = (config.host, config.port);
     let http = webhook_http_client()?;
     let personal_settings = config.personal.clone();
-    let history = Arc::new(MessageHistory::open(&history_path(
-        &config.whatsapp_database_path,
-    ))?);
+    let history = Arc::new(MessageHistory::open(
+        &history_path(&config.whatsapp_database_path),
+        config.history_retention,
+    )?);
+    info!(
+        hours = config.history_retention.as_secs() / 3600,
+        "Message history retention configured"
+    );
     let prune = tokio::spawn(history::run_prune_loop(Arc::clone(&history)));
     let mcp_settings = config.mcp.clone();
     let assistant = match &personal_settings {

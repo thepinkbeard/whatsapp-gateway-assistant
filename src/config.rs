@@ -16,6 +16,8 @@ pub struct Config {
     pub transcribe: TranscribeSettings,
     pub br_ninth_digit_keep_ddds: crate::whatsapp::phone::KeepNinthDigitDdds,
     pub takeover: TakeoverSettings,
+    /// How long messages stay in `message_history.db`. Default 24 hours.
+    pub history_retention: Duration,
 }
 
 /// Human takeover: 1:1 chats pause the assistant while staff reply from the
@@ -136,6 +138,8 @@ pub enum ConfigError {
     InvalidBrNinthDigitKeepDdds(&'static str),
     #[error("HUMAN_TAKEOVER_TIMEOUT_MINUTES must be a positive integer")]
     InvalidTakeoverTimeout,
+    #[error("HISTORY_RETENTION_HOURS must be a positive integer")]
+    InvalidHistoryRetention,
     #[error("{0}")]
     InvalidTakeoverExemptPhones(&'static str),
 }
@@ -171,6 +175,8 @@ impl Config {
         )
         .map_err(ConfigError::InvalidBrNinthDigitKeepDdds)?;
         let takeover = takeover_from_env()?;
+        let history_retention =
+            history_retention_from_parts(env::var("HISTORY_RETENTION_HOURS").ok())?;
 
         Ok(Self {
             host,
@@ -187,8 +193,31 @@ impl Config {
             transcribe,
             br_ninth_digit_keep_ddds,
             takeover,
+            history_retention,
         })
     }
+}
+
+/// Default window of `message_history.db` when `HISTORY_RETENTION_HOURS` is unset.
+pub const DEFAULT_HISTORY_RETENTION_HOURS: u64 = 24;
+
+/// Parses `HISTORY_RETENTION_HOURS`. Unset or empty keeps the 24-hour default.
+pub fn history_retention_from_parts(value: Option<String>) -> Result<Duration, ConfigError> {
+    let hours = match value.map(|value| value.trim().to_owned()) {
+        None => DEFAULT_HISTORY_RETENTION_HOURS,
+        Some(value) if value.is_empty() => DEFAULT_HISTORY_RETENTION_HOURS,
+        Some(value) => value
+            .parse::<u64>()
+            .ok()
+            .filter(|hours| *hours > 0)
+            .ok_or(ConfigError::InvalidHistoryRetention)?,
+    };
+    let seconds = hours
+        .checked_mul(60 * 60)
+        .ok_or(ConfigError::InvalidHistoryRetention)?;
+    let retention = Duration::from_secs(seconds);
+    chrono::Duration::from_std(retention).map_err(|_| ConfigError::InvalidHistoryRetention)?;
+    Ok(retention)
 }
 
 fn takeover_from_env() -> Result<TakeoverSettings, ConfigError> {
@@ -474,7 +503,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        TranscribeSettings, inbound_webhook_from_parts, media_from_parts, transcribe_from_parts,
+        TranscribeSettings, history_retention_from_parts, inbound_webhook_from_parts,
+        media_from_parts, transcribe_from_parts,
     };
 
     #[test]
@@ -531,6 +561,47 @@ mod tests {
         assert!(media_from_parts(None, Some("0".to_owned())).is_err());
         assert!(media_from_parts(None, Some("65".to_owned())).is_err());
         assert!(media_from_parts(None, Some("dez".to_owned())).is_err());
+    }
+
+    #[test]
+    fn history_retention_defaults_to_twenty_four_hours() {
+        assert_eq!(
+            history_retention_from_parts(None).unwrap(),
+            Duration::from_secs(24 * 60 * 60)
+        );
+        assert_eq!(
+            history_retention_from_parts(Some(String::new())).unwrap(),
+            Duration::from_secs(24 * 60 * 60)
+        );
+        assert_eq!(
+            history_retention_from_parts(Some("  ".to_owned())).unwrap(),
+            Duration::from_secs(24 * 60 * 60)
+        );
+    }
+
+    #[test]
+    fn history_retention_accepts_a_custom_hour_count() {
+        assert_eq!(
+            history_retention_from_parts(Some("72".to_owned())).unwrap(),
+            Duration::from_secs(72 * 60 * 60)
+        );
+        assert_eq!(
+            history_retention_from_parts(Some(" 720 ".to_owned())).unwrap(),
+            Duration::from_secs(720 * 60 * 60)
+        );
+    }
+
+    #[test]
+    fn history_retention_rejects_invalid_values() {
+        assert!(history_retention_from_parts(Some("0".to_owned())).is_err());
+        assert!(history_retention_from_parts(Some("-1".to_owned())).is_err());
+        assert!(history_retention_from_parts(Some("24h".to_owned())).is_err());
+        assert!(history_retention_from_parts(Some("trinta".to_owned())).is_err());
+        let error = history_retention_from_parts(Some("0".to_owned())).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "HISTORY_RETENTION_HOURS must be a positive integer"
+        );
     }
 
     #[test]

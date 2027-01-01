@@ -3,10 +3,12 @@ mod store;
 mod validate;
 mod webhook;
 
+#[cfg(test)]
+pub use inbound::build_inbound_payload;
 pub(crate) use inbound::quoted_stanza_id;
 pub use inbound::{
-    InboundMessagePayload, build_inbound_payload, dispatch_inbound, dispatch_inbound_webhook,
-    message_text, synthetic_oncall_message, unwrap_inbound_message,
+    InboundMessagePayload, dispatch_inbound, dispatch_inbound_webhook, message_text,
+    synthetic_oncall_message, unwrap_inbound_message,
 };
 pub use store::{Observer, ObserverStore, mask_bearer_token, observer_store_path};
 pub use validate::{

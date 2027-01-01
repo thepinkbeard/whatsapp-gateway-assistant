@@ -1,5 +1,6 @@
-//! The last 24 hours of WhatsApp messages, kept so a bot can read a whole
-//! conversation instead of one isolated message. Older rows are deleted.
+//! Recent WhatsApp messages, kept so a bot can read a whole conversation
+//! instead of one isolated message. The window is `HISTORY_RETENTION_HOURS`
+//! (default 24). Older rows are deleted.
 
 use std::{
     path::{Path, PathBuf},
@@ -24,8 +25,10 @@ use crate::{
     whatsapp::service::normalize_phone,
 };
 
-/// How long a message stays in the database.
-pub const RETENTION: Duration = Duration::hours(24);
+/// Default retention when `HISTORY_RETENTION_HOURS` is unset. Matches
+/// [`crate::config::DEFAULT_HISTORY_RETENTION_HOURS`].
+#[cfg(test)]
+pub const DEFAULT_RETENTION: Duration = Duration::hours(24);
 pub const DEFAULT_LIMIT: usize = 30;
 pub const MAX_LIMIT: usize = 200;
 const PRUNE_EVERY: StdDuration = StdDuration::from_secs(10 * 60);
@@ -171,6 +174,7 @@ impl ChatFilter {
 
 pub struct MessageHistory {
     connection: Arc<Mutex<Connection>>,
+    retention: Duration,
 }
 
 pub fn history_path(database_path: &Path) -> PathBuf {
@@ -181,7 +185,7 @@ pub fn history_path(database_path: &Path) -> PathBuf {
 }
 
 impl MessageHistory {
-    pub fn open(path: &Path) -> Result<Self, AppError> {
+    pub fn open(path: &Path, retention: StdDuration) -> Result<Self, AppError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|error| {
                 tracing::error!(error = %error, path = %path.display(), "Message history directory could not be created");
@@ -192,15 +196,20 @@ impl MessageHistory {
             tracing::error!(error = %error, path = %path.display(), "Message history could not be opened");
             AppError::StorageFailed
         })?;
-        Self::with_connection(connection)
+        Self::with_connection(connection, chrono_retention(retention)?)
     }
 
     #[cfg(test)]
     pub fn in_memory() -> Self {
-        Self::with_connection(Connection::open_in_memory().unwrap()).unwrap()
+        Self::in_memory_with_retention(DEFAULT_RETENTION)
     }
 
-    fn with_connection(connection: Connection) -> Result<Self, AppError> {
+    #[cfg(test)]
+    pub fn in_memory_with_retention(retention: Duration) -> Self {
+        Self::with_connection(Connection::open_in_memory().unwrap(), retention).unwrap()
+    }
+
+    fn with_connection(connection: Connection, retention: Duration) -> Result<Self, AppError> {
         connection
             .execute_batch(
                 "PRAGMA journal_mode = WAL;
@@ -252,7 +261,20 @@ impl MessageHistory {
             .map_err(storage_error)?;
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
+            retention,
         })
+    }
+
+    fn cutoff(&self, now: DateTime<Utc>) -> DateTime<Utc> {
+        now - self.retention
+    }
+
+    fn cutoff_millis(&self, now: DateTime<Utc>) -> i64 {
+        self.cutoff(now).timestamp_millis()
+    }
+
+    fn outside_retention(&self, at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+        at < self.cutoff(now)
     }
 
     /// Stores a message and refreshes the conversation row. Ids already stored,
@@ -260,7 +282,7 @@ impl MessageHistory {
     /// are ignored. A new `chat_name` fills a blank title; it never overwrites
     /// a title already kept for that chat.
     pub async fn record(&self, message: NewMessage, now: DateTime<Utc>) -> Result<(), AppError> {
-        if message.message_id.trim().is_empty() || message.at < now - RETENTION {
+        if message.message_id.trim().is_empty() || self.outside_retention(message.at, now) {
             return Ok(());
         }
         self.blocking(move |connection| {
@@ -322,7 +344,7 @@ impl MessageHistory {
         now: DateTime<Utc>,
     ) -> Result<Option<StoredMessage>, AppError> {
         let message_id = message_id.to_owned();
-        let cutoff = (now - RETENTION).timestamp_millis();
+        let cutoff = self.cutoff_millis(now);
         self.blocking(move |connection| {
             let row = connection
                 .query_row(
@@ -344,7 +366,7 @@ impl MessageHistory {
     }
 
     /// CDN keys for a stored inbound attachment, if the row is still in the
-    /// 24-hour window. Bytes themselves are not kept.
+    /// retention window. Bytes themselves are not kept.
     pub async fn media_by_id(
         &self,
         account: Account,
@@ -352,7 +374,7 @@ impl MessageHistory {
         now: DateTime<Utc>,
     ) -> Result<Option<StoredMedia>, AppError> {
         let message_id = message_id.to_owned();
-        let cutoff = (now - RETENTION).timestamp_millis();
+        let cutoff = self.cutoff_millis(now);
         self.blocking(move |connection| load_media(connection, account, &message_id, cutoff))
             .await
     }
@@ -368,7 +390,7 @@ impl MessageHistory {
         at: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<(), AppError> {
-        if message_id.trim().is_empty() || at < now - RETENTION {
+        if message_id.trim().is_empty() || self.outside_retention(at, now) {
             return Ok(());
         }
         let message_id = message_id.to_owned();
@@ -461,7 +483,7 @@ impl MessageHistory {
         now: DateTime<Utc>,
     ) -> Result<Vec<StoredChat>, AppError> {
         let limit = limit.clamp(1, MAX_LIMIT);
-        let cutoff = (now - RETENTION).timestamp_millis();
+        let cutoff = self.cutoff_millis(now);
         let account = account.map(Account::as_str);
         let query = query.map(str::trim).filter(|value| !value.is_empty());
         let folded_query = query.map(fold_key);
@@ -589,7 +611,7 @@ impl MessageHistory {
         now: DateTime<Utc>,
     ) -> Result<Vec<StoredMessage>, AppError> {
         let limit = limit.clamp(1, MAX_LIMIT) as i64;
-        let cutoff = (now - RETENTION).timestamp_millis();
+        let cutoff = self.cutoff_millis(now);
         let account = account.map(Account::as_str);
         self.blocking(move |connection| {
             let (filter, key) = match &chat {
@@ -653,7 +675,7 @@ impl MessageHistory {
 
     /// Deletes everything older than the retention window.
     pub async fn prune(&self, now: DateTime<Utc>) -> Result<usize, AppError> {
-        let cutoff = (now - RETENTION).timestamp_millis();
+        let cutoff = self.cutoff_millis(now);
         self.blocking(move |connection| {
             let messages =
                 connection.execute("DELETE FROM messages WHERE at_ms < ?1", params![cutoff])?;
@@ -679,6 +701,13 @@ impl MessageHistory {
         .await
         .map_err(|_| AppError::StorageFailed)?
     }
+}
+
+fn chrono_retention(retention: StdDuration) -> Result<Duration, AppError> {
+    Duration::from_std(retention).map_err(|error| {
+        tracing::error!(error = %error, "Message history retention is out of range");
+        AppError::StorageFailed
+    })
 }
 
 fn storage_error(error: rusqlite::Error) -> AppError {
@@ -1253,6 +1282,110 @@ mod tests {
             .await
             .unwrap();
         assert!(messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn default_retention_hides_a_forty_eight_hour_message() {
+        let history = MessageHistory::in_memory();
+        history
+            .record(
+                message("H48", "555199999999", now() - Duration::hours(48)),
+                now(),
+            )
+            .await
+            .unwrap();
+        let messages = history
+            .recent(ChatFilter::Phone("555199999999".into()), None, 10, now())
+            .await
+            .unwrap();
+        assert!(messages.is_empty());
+        assert!(
+            history
+                .message_by_id(Account::Primary, "H48", now())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_retention_keeps_a_forty_eight_hour_message() {
+        let history = MessageHistory::in_memory_with_retention(Duration::hours(72));
+        history
+            .record(
+                message("H48", "555199999999", now() - Duration::hours(48)),
+                now(),
+            )
+            .await
+            .unwrap();
+        let messages = history
+            .recent(ChatFilter::Phone("555199999999".into()), None, 10, now())
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].message_id, "H48");
+        let stored = history
+            .message_by_id(Account::Primary, "H48", now())
+            .await
+            .unwrap()
+            .expect("still inside 72 hours");
+        assert_eq!(stored.message_id, "H48");
+        let chats = history.recent_chats(None, None, 10, now()).await.unwrap();
+        assert_eq!(chats.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn twenty_four_hour_prune_removes_a_message_kept_by_seventy_two_hours() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("message_history.db");
+        let long = MessageHistory::open(&path, StdDuration::from_secs(72 * 60 * 60)).unwrap();
+        long.record(
+            message("H48", "555199999999", now() - Duration::hours(48)),
+            now(),
+        )
+        .await
+        .unwrap();
+        long.record_media(
+            Account::Primary,
+            "H48",
+            "555199999999@s.whatsapp.net",
+            StoredMedia {
+                media_type: "document".to_owned(),
+                filename: Some("contrato.pdf".to_owned()),
+                mimetype: Some("application/pdf".to_owned()),
+                size: Some(2048),
+                direct_path: Some("/v/t62/contrato".to_owned()),
+                media_key: Some(vec![1; 32]),
+                file_sha256: Some(vec![2; 32]),
+                file_enc_sha256: Some(vec![3; 32]),
+                file_length: Some(2048),
+            },
+            now() - Duration::hours(48),
+            now(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            long.media_by_id(Account::Primary, "H48", now())
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let short = MessageHistory::open(&path, StdDuration::from_secs(24 * 60 * 60)).unwrap();
+        assert!(short.prune(now()).await.unwrap() > 0);
+        assert!(
+            long.recent(ChatFilter::Phone("555199999999".into()), None, 10, now())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            long.media_by_id(Account::Primary, "H48", now())
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
